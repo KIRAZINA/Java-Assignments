@@ -153,6 +153,59 @@ class LRUCacheTest {
         assertThrows(IllegalArgumentException.class, () -> new LRUCache<>(2, -10));
     }
 
+    // ==================== Task 2: Dual TTL (DUAL policy) ====================
+
+    /**
+     * Task 5.2 (scaled 4x down for CI speed): writeTtl=4s acts as a HARD age ceiling while
+     * accessTtl=1s keeps the entry alive as long as it is read at least once per second.
+     * Reads at ~0.3s/0.6s/... keep resetting the idle clock; the entry must STILL die at
+     * creationTime + writeTtl because someone kept it "hot" past its freshness limit.
+     */
+    @Test
+    void dualPolicyAccessTtlKeepsHotDataAliveButWriteTtlIsHardLimit() throws InterruptedException {
+        LRUCache<String, String> cache = new LRUCache<>(10, 4, 1); // write=4s, access=1s
+        cache.put("hot", "value");
+
+        // Read repeatedly well inside the access TTL — each read resets the idle clock.
+        for (int i = 0; i < 8; i++) {
+            Thread.sleep(300);
+            assertEquals("value", cache.get("hot"),
+                    "read #" + i + ": hot data should survive via access TTL");
+        }
+        assertEquals(8, cache.getStats().getHits());
+
+        // Now stop reading long enough to blow through the write TTL's hard ceiling.
+        Thread.sleep(2_000); // total age ≈ 4.4s+ > 4s write limit despite fresh accesses
+        assertNull(cache.get("hot"),
+                "write TTL is a hard ceiling — no amount of reads may extend data age");
+    }
+
+    /** The idle half of DUAL: an unread entry dies after accessTtl even with a huge write TTL. */
+    @Test
+    void dualPolicyIdleEntryExpiresAfterAccessTtl() throws InterruptedException {
+        LRUCache<String, String> cache = new LRUCache<>(10, 60, 1); // write=60s, access=1s
+        cache.put("cold", "value");
+        Thread.sleep(1_200);
+        assertNull(cache.get("cold"), "idle beyond access TTL must expire even if young");
+    }
+
+    /**
+     * Task 3 support: expired entries stay retrievable via getStale for stale-while-revalidate,
+     * without polluting hit/miss statistics.
+     */
+    @Test
+    void expiredEntryRemainsAvailableViaGetStale() throws InterruptedException {
+        LRUCache<String, String> cache = new LRUCache<>(10, 1);
+        cache.put("swr", "last-known");
+        Thread.sleep(1_100);
+
+        assertNull(cache.get("swr"));                       // logically expired → miss
+        assertEquals("last-known", cache.getStale("swr"));  // SWR rescue path still works
+        CacheStats stats = cache.getStats();
+        assertEquals(1, stats.getMisses());
+        assertEquals(0, stats.getHits());                   // getStale must not count hits
+    }
+
     @Test
     void shouldSupportConcurrentAccessDifferentKeys() throws InterruptedException, ExecutionException {
         LRUCache<String, String> cache = new LRUCache<>(100, 300);

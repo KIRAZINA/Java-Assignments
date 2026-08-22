@@ -25,7 +25,12 @@ public class DataController {
         if (query == null || query.isBlank()) {
             return ResponseEntity.badRequest().build();
         }
-        return ResponseEntity.ok(dataService.fetchData(query));
+        DataResponse response = dataService.fetchData(query);
+        // Task 3/4: surface WHY the response looks the way it does. Clients (and CDN layers in
+        // front of us) can honour X-Cache-Status: STALE to decide on revalidation behaviour.
+        return ResponseEntity.ok()
+                .header("X-Cache-Status", response.getCacheStatus().name())
+                .body(response);
     }
 
     @GetMapping("/cache/stats")

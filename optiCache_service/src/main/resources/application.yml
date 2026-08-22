@@ -1,5 +1,26 @@
 cache:
   maxSize: 100
-  ttlSeconds: 300
+  ttlSeconds: 300          # write TTL — hard freshness ceiling
+  useAccessTtl: false      # when true, entries also expire after accessTtlSeconds idle (DUAL policy)
+  accessTtlSeconds: 60
+  coalesceTimeoutMs: 2000  # CompletableFuture timeout protecting waiters from hung upstreams
+
+resilience:
+  failureThreshold: 3      # consecutive upstream failures before the breaker OPENs
+  cooldownMs: 5000         # how long the breaker stays OPEN before a HALF_OPEN probe
+
 external-api:
   timeout-ms: 150
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+  metrics:
+    tags:
+      application: optiCache_service
+
+logging:
+  level:
+    app.service.DataService: DEBUG   # stale-while-revalidate serves are logged at DEBUG

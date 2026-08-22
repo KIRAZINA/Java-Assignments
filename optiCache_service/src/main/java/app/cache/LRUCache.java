@@ -5,9 +5,37 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+/**
+ * Thread-safe LRU cache built from scratch on {@link ConcurrentHashMap} semantics via an
+ * access-ordered {@link LinkedHashMap}. No Caffeine, no Redis, no Spring caching abstractions.
+ *
+ * <h2>Dual TTL policies (Task 2)</h2>
+ * <p>"Expiration" is not one concept. This cache supports three policies:</p>
+ * <ul>
+ *   <li><b>WRITE</b> — an entry dies {@code writeTtl} after it was created. Guarantees an upper
+ *       bound on data age; the classic "cache for N seconds" behaviour.</li>
+ *   <li><b>ACCESS</b> — an entry dies {@code ttl} of <em>idle time</em> since its last read.
+ *       Hot data stays alive indefinitely; cold data evicts itself.</li>
+ *   <li><b>DUAL</b> — BOTH checks apply at once:
+ *       {@code expired = (age > writeTtl) OR (idle > accessTtl)}. This is the production-grade
+ *       combination: Access TTL keeps frequently-read "hot" keys alive far longer than their
+ *       write TTL would allow, while Write TTL still acts as a HARD freshness ceiling so no key
+ *       can serve unbounded-old data merely because someone keeps reading it.</li>
+ * </ul>
+ *
+ * <h2>Stale-while-revalidate support</h2>
+ * <p>Expired entries are <em>logically</em> dead ({@link #get(Object)} counts a miss and returns
+ * null) but are deliberately NOT removed from the store on read. {@link #getStale(Object)} can
+ * therefore resurrect the last-known value when the upstream API is failing — the cornerstone
+ * of graceful degradation. Physical removal happens only through explicit invalidation or LRU
+ * size eviction, so stale memory is bounded.</p>
+ */
 public class LRUCache<K, V> implements Cache<K, V> {
     private final int maxSize;
+    /** Write TTL in nanos (also the hard-limit TTL in DUAL mode). */
     private final long ttlNanos;
+    /** Access (idle) TTL in nanos — only consulted in DUAL mode. */
+    private final long accessTtlNanos;
     private final ExpirationPolicy expirationPolicy;
     private final Map<K, CacheEntry<V>> store;
     private final Object storeLock = new Object();
@@ -20,9 +48,10 @@ public class LRUCache<K, V> implements Cache<K, V> {
      * Expiration policy: determines how entries are expired.
      * WRITE: expired based on creation time
      * ACCESS: expired based on last access time
+     * DUAL: expired when EITHER the write limit or the idle limit is exceeded
      */
     public enum ExpirationPolicy {
-        WRITE, ACCESS
+        WRITE, ACCESS, DUAL
     }
 
     public LRUCache(int maxSize, long ttlSeconds) {
@@ -30,14 +59,31 @@ public class LRUCache<K, V> implements Cache<K, V> {
     }
 
     public LRUCache(int maxSize, long ttlSeconds, ExpirationPolicy expirationPolicy) {
+        this(maxSize, ttlSeconds, expirationPolicy, ttlSeconds);
+    }
+
+    /**
+     * Dual-TTL constructor: entries expire when they are older than {@code writeTtlSeconds}
+     * (hard limit) OR idle longer than {@code accessTtlSeconds}.
+     */
+    public LRUCache(int maxSize, long writeTtlSeconds, long accessTtlSeconds) {
+        this(maxSize, writeTtlSeconds, ExpirationPolicy.DUAL, accessTtlSeconds);
+    }
+
+    private LRUCache(int maxSize, long ttlSeconds, ExpirationPolicy expirationPolicy,
+                     long accessTtlSeconds) {
         if (maxSize <= 0) {
             throw new IllegalArgumentException("maxSize must be positive");
         }
         if (ttlSeconds <= 0) {
             throw new IllegalArgumentException("ttlSeconds must be positive");
         }
+        if (accessTtlSeconds <= 0) {
+            throw new IllegalArgumentException("accessTtlSeconds must be positive");
+        }
         this.maxSize = maxSize;
         this.ttlNanos = ttlSeconds * 1_000_000_000L;
+        this.accessTtlNanos = accessTtlSeconds * 1_000_000_000L;
         this.expirationPolicy = expirationPolicy;
         // LinkedHashMap with access-order (true = LRU ordering)
         this.store = new LinkedHashMap<K, CacheEntry<V>>(16, 0.75f, true) {
@@ -62,12 +108,29 @@ public class LRUCache<K, V> implements Cache<K, V> {
                 return null;
             }
             if (isExpired(entry, now)) {
-                store.remove(key);
+                // Task 3: keep the corpse! Stale-while-revalidate needs the last-known value
+                // when upstream fails, so expiry is logical (counted as a miss) not physical.
                 misses.incrementAndGet();
                 return null;
             }
             entry.access(now);
             hits.incrementAndGet();
+            return entry.getValue();
+        }
+    }
+
+    @Override
+    public V getStale(K key) {
+        if (key == null) {
+            return null;
+        }
+        synchronized (storeLock) {
+            CacheEntry<V> entry = store.get(key);
+            if (entry == null) {
+                return null;
+            }
+            // Deliberately NO expiry check and NO stats — this is the SWR rescue path.
+            entry.access(System.nanoTime());
             return entry.getValue();
         }
     }
@@ -93,7 +156,6 @@ public class LRUCache<K, V> implements Cache<K, V> {
             store.remove(key);
         }
         // Clean up the lock to prevent memory leak
-        // This helps reduce accumulation over time
         keyLocks.remove(key);
     }
 
@@ -109,23 +171,23 @@ public class LRUCache<K, V> implements Cache<K, V> {
 
     /**
      * Determines if a cache entry has expired based on configured policy.
-     * WRITE: expires based on creation time
-     * ACCESS: expires based on last access time
+     * In DUAL mode the write TTL acts as a hard age ceiling while the access TTL bounds idle
+     * time — either one firing expires the entry.
      */
     private boolean isExpired(CacheEntry<V> entry, long now) {
         return switch (expirationPolicy) {
             case WRITE -> now - entry.getCreatedAtNanos() >= ttlNanos;
             case ACCESS -> now - entry.getLastAccessedAtNanos() >= ttlNanos;
+            case DUAL -> now - entry.getCreatedAtNanos() >= ttlNanos
+                    || now - entry.getLastAccessedAtNanos() >= accessTtlNanos;
         };
     }
 
     /**
      * Evicts the least recently used entry when cache exceeds maxSize.
-     * Uses LinkedHashMap's natural LRU ordering (access-order iteration).
      */
     private void evictIfNeeded() {
         while (store.size() > maxSize) {
-            // LinkedHashMap iteration in insertion-order gives us eldest entry
             K eldestKey = store.keySet().iterator().next();
             store.remove(eldestKey);
             evictions.incrementAndGet();
