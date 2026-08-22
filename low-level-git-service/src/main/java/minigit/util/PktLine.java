@@ -1,0 +1,115 @@
+package minigit.util;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * pkt-line framing — the wire format of the Git smart HTTP protocol.
+ *
+ * <p>Every logical line in {@code info/refs}, {@code git-upload-pack} and
+ * {@code git-receive-pack} traffic is prefixed with a 4-character lowercase-hex length. The
+ * length counts <em>itself</em>, so a payload of 5 bytes is framed as {@code "0009"} followed by
+ * those 5 bytes. Two special frames exist:</p>
+ * <ul>
+ *   <li><b>flush-pkt</b> {@code "0000"} — end-of-section marker,</li>
+ *   <li><b>delim-pkt</b> {@code "0001"} — section separator (protocol v2 only).</li>
+ * </ul>
+ *
+ * <p>Example advertisement from a server:</p>
+ * <pre>
+ * 001e# service=git-upload-pack\n0000000e{40-hex} HEAD\n0000...
+ * </pre>
+ */
+public final class PktLine {
+
+    private PktLine() {
+    }
+
+    /**
+     * Frames one payload string (a trailing '\n' is NOT added automatically).
+     *
+     * @param payload raw payload bytes
+     * @return 4-byte hex length prefix + payload
+     */
+    public static byte[] encode(byte[] payload) {
+        int total = payload.length + 4;
+        String prefix = String.format("%04x", total);
+        byte[] out = new byte[total];
+        System.arraycopy(prefix.getBytes(StandardCharsets.US_ASCII), 0, out, 0, 4);
+        System.arraycopy(payload, 0, out, 4, payload.length);
+        return out;
+    }
+
+    /** Convenience overload for UTF-8 payloads. */
+    public static byte[] encode(String payload) {
+        return encode(payload.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** flush-pkt: {@code 0000}. */
+    public static byte[] flush() {
+        return "0000".getBytes(StandardCharsets.US_ASCII);
+    }
+
+    // ==================== Decoding ====================
+
+    /**
+     * Decoded result of scanning a pkt-line stream.
+     *
+     * @param lines  payloads in order (without length prefixes)
+     * @param packOffset index into the source array just past the terminating flush-pkt,
+     *                   or -1 if no flush-pkt was seen (payload continues to EOF)
+     */
+    public record PktLines(List<String> lines, int packOffset) {
+    }
+
+    /**
+     * Scans pkt-lines from {@code data[offset..]} until a flush-pkt or end of input.
+     *
+     * @param data   raw bytes
+     * @param offset start offset
+     * @return decoded payloads plus the offset where non-pkt data begins
+     */
+    public static PktLines decode(byte[] data, int offset) {
+        List<String> lines = new ArrayList<>();
+        int pos = offset;
+        while (pos + 4 <= data.length) {
+            String lenHex = new String(data, pos, 4, StandardCharsets.US_ASCII);
+            int len;
+            try {
+                len = Integer.parseInt(lenHex, 16);
+            } catch (NumberFormatException e) {
+                break; // not pkt-line data anymore
+            }
+            if (len == 0) {                 // flush-pkt
+                return new PktLines(lines, pos + 4);
+            }
+            if (len == 1 || len < 4 || pos + len > data.length) {
+                break;                      // delim-pkt / malformed / truncated
+            }
+            lines.add(new String(data, pos + 4, len - 4, StandardCharsets.UTF_8));
+            pos += len;
+        }
+        return new PktLines(lines, -1);
+    }
+
+    /** Splits a command/want payload at the NUL capability separator, if present. */
+    public static String stripCapabilities(String line) {
+        int nul = line.indexOf('\0');
+        return nul >= 0 ? line.substring(0, nul) : line;
+    }
+
+    /** Small helper used by handlers to assemble multi-line bodies. */
+    public static byte[] concat(byte[]... parts) {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            for (byte[] p : parts) {
+                out.write(p);
+            }
+            return out.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+}

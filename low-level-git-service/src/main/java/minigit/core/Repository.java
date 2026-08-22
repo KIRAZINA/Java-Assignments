@@ -16,70 +16,102 @@ import java.util.List;
  * Provides composite operations like initialization, commits, and repository management.
  */
 public class Repository {
-    
+
     private final Path gitRoot;
     private final ObjectStore objectStore;
     private final RefManager refManager;
-    
+    private final StorageMetrics metrics;
+    /** Write-ahead-log manager providing atomicity across "store objects + move refs". */
+    private final TransactionManager transactionManager;
+
     /**
      * Creates a Repository for the given directory.
-     * 
+     *
      * @param gitRoot the root directory of the repository
      */
     public Repository(Path gitRoot) {
         this.gitRoot = gitRoot;
-        this.objectStore = new ObjectStore(gitRoot);
-        this.refManager = new RefManager(gitRoot);
+        this.metrics = new StorageMetrics();
+        this.objectStore = new ObjectStore(gitRoot, metrics);
+        this.refManager = new RefManager(gitRoot, metrics);
+        this.transactionManager = new TransactionManager(gitRoot, objectStore, refManager);
     }
-    
+
+    /**
+     * Gets the shared metrics collector.
+     */
+    public StorageMetrics getMetrics() {
+        return metrics;
+    }
+
+    /**
+     * Gets the WAL-backed transaction manager.
+     */
+    public TransactionManager getTransactionManager() {
+        return transactionManager;
+    }
+
     /**
      * Initializes a new Git repository.
-     * Creates the .mini-git directory structure and initial references.
-     * 
+     * Creates the .mini-git directory structure and initial references,
+     * then replays the write-ahead log to roll back any crash-interrupted work.
+     *
      * @throws RuntimeException if initialization fails
      */
     public synchronized void initialize() {
         // Create .mini-git directory
         Path miniGitDir = gitRoot.resolve(".mini-git");
         PathUtils.ensureDirectoryExists(miniGitDir);
-        
+
         // Initialize object store and ref manager
         objectStore.initialize();
         refManager.initialize();
+
+        // Task 1: recovery — finish or undo whatever an earlier process left half-done.
+        transactionManager.initialize();
+        transactionManager.recover();
     }
-    
+
+    /**
+     * Creates a commit object and updates references as ONE atomic transaction (Task 1).
+     * The object write and the HEAD swing are bracketed by WAL records; if anything throws,
+     * the transaction is aborted so recovery removes the orphaned object.
+     *
+     * @return the created commit's hash
+     */
+    public synchronized String createCommit(String treeHash, String parentHash, String author, String message) {
+        Commit commit = new Commit(treeHash, parentHash, author, message);
+        GitObject commitObject = new GitObject(ObjectType.COMMIT, commit.serialize());
+
+        TransactionManager.Transaction tx = transactionManager.begin();
+        try {
+            // Store the commit object
+            objectStore.store(commitObject);
+            tx.logWriteObject(commitObject.getHash());
+
+            // Update HEAD to point to the new commit
+            String oldHead = refManager.getCurrentCommit();
+            refManager.setHead(commitObject.getHash());
+            tx.logUpdateRef("HEAD", oldHead, commitObject.getHash());
+
+            tx.commit();
+        } catch (RuntimeException e) {
+            tx.close(); // abort → eligible for rollback on next recover()
+            throw e;
+        }
+
+        return commit.getHash();
+    }
+
     /**
      * Checks if this is a valid Git repository.
-     * 
+     *
      * @return true if .mini-git directory exists
      */
     public boolean isRepository() {
         return gitRoot.resolve(".mini-git").toFile().exists();
     }
-    
-    /**
-     * Creates a commit object and updates references.
-     * 
-     * @param treeHash hash of the tree object
-     * @param parentHash hash of the parent commit (null for initial commit)
-     * @param author author information
-     * @param message commit message
-     * @return the created commit's hash
-     * @throws RuntimeException if commit creation fails
-     */
-    public String createCommit(String treeHash, String parentHash, String author, String message) {
-        Commit commit = new Commit(treeHash, parentHash, author, message);
-        GitObject commitObject = new GitObject(ObjectType.COMMIT, commit.serialize());
-        
-        // Store the commit object
-        objectStore.store(commitObject);
-        
-        // Update HEAD to point to the new commit
-        refManager.setHead(commit.getHash());
-        
-        return commit.getHash();
-    }
-    
+
     /**
      * Creates an initial commit (no parent).
      * 

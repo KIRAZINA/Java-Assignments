@@ -13,6 +13,8 @@ public class Response {
     private final String statusText;
     private final Map<String, String> headers;
     private final byte[] body;
+    /** True when this response must be emitted with chunked transfer-encoding (Task 3). */
+    private final boolean chunked;
     
     // Common HTTP status codes
     public static final int OK = 200;
@@ -45,10 +47,44 @@ public class Response {
      * @param body the response body (may be null)
      */
     public Response(int statusCode, Map<String, String> headers, byte[] body) {
+        this(statusCode, headers, body, false);
+    }
+
+    /**
+     * Full constructor including chunked transfer-encoding selection.
+     */
+    public Response(int statusCode, Map<String, String> headers, byte[] body, boolean chunked) {
         this.statusCode = statusCode;
         this.statusText = STATUS_TEXTS.getOrDefault(statusCode, "Unknown");
         this.headers = headers != null ? new HashMap<>(headers) : new HashMap<>();
         this.body = body;
+        this.chunked = chunked;
+    }
+
+    /**
+     * Creates a 200 response whose body will be emitted with chunked transfer-encoding.
+     * This fixes the catalog's "no chunked TE on responses" limitation: the body is written as
+     * a series of size-prefixed chunks terminated by a zero-length chunk, so clients (including
+     * real Git's libcurl) can consume arbitrarily large payloads without a Content-Length.
+     *
+     * @param contentType the content type
+     * @param body the body bytes
+     * @return chunked Response
+     */
+    public static Response okChunked(String contentType, byte[] body) {
+        Response response = new Response(OK, new HashMap<>(), body, true);
+        if (contentType != null) {
+            response.setContentType(contentType);
+        }
+        response.setHeader("Transfer-Encoding", "chunked");
+        return response;
+    }
+
+    /**
+     * @return true if this response must be written with chunked transfer-encoding
+     */
+    public boolean isChunked() {
+        return chunked;
     }
     
     /**

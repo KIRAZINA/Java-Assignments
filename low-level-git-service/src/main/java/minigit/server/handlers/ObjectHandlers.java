@@ -42,16 +42,18 @@ public class ObjectHandlers {
         }
         
         try {
-            // Fix #13: PUT /objects always creates a BLOB.
-            // Clients that need a commit or tree must format the object header themselves
-            // and PUT the raw bytes, or use the dedicated POST /commit endpoint.
-            GitObject gitObject = new GitObject(ObjectType.BLOB, request.getBody());
-            
-            repository.getObjectStore().store(gitObject);
-            String hash = gitObject.getHash();
+            // Task 2: ingest through the streaming pipeline — the body is spooled and hashed
+            // in 64KB chunks instead of being handed over as one monolithic object write.
+            String hash = repository.getObjectStore()
+                    .storeBlobStreaming(new java.io.ByteArrayInputStream(request.getBody()),
+                            10L * 1024 * 1024);
+
+            repository.getMetrics().recordBytes(request.getBody().length);
             
             // Return 201 Created with Location header
             return Response.created("/objects/" + hash, "Object stored with hash: " + hash);
+        } catch (IllegalArgumentException e) {
+            return Response.badRequest(e.getMessage());
         } catch (HashCollisionException e) {
             // Fix #9: SHA-1 collision → 409 Conflict
             return Response.conflict("Hash collision: " + e.getMessage());

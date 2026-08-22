@@ -14,7 +14,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import minigit.core.Repository;
+import minigit.server.handlers.GitProtocolHandler;
+import minigit.server.handlers.MaintenanceHandlers;
 import minigit.server.handlers.ObjectHandlers;
+import minigit.server.handlers.PackfileHandler;
 import minigit.server.handlers.RefHandlers;
 import minigit.server.handlers.RepositoryHandlers;
 
@@ -59,27 +62,44 @@ public class HttpServer {
         RepositoryHandlers repoHandlers = new RepositoryHandlers(repository);
         ObjectHandlers objectHandlers = new ObjectHandlers(repository);
         RefHandlers refHandlers = new RefHandlers(repository);
-        
+        PackfileHandler packfileHandler = new PackfileHandler(repository);
+        GitProtocolHandler gitProtocolHandler = new GitProtocolHandler(repository);
+        MaintenanceHandlers maintenanceHandlers = new MaintenanceHandlers(repository);
+
         // Repository endpoints
         router.get("/", repoHandlers::handleRoot);
         router.post("/init", repoHandlers::handleInit);
         router.get("/status", repoHandlers::handleStatus);
         router.post("/commit", repoHandlers::handleCommit);
-        
+
         // Object endpoints
         router.put("/objects", objectHandlers::handlePutObject);
         router.get("/objects/{hash}", objectHandlers::handleGetObject);
         router.head("/objects/{hash}", objectHandlers::handleHeadObject);
-        
+
         // Reference endpoints
         router.get("/refs", refHandlers::handleListRefs);
         router.get("/refs/{name}", refHandlers::handleGetRef);
         router.put("/refs/{name}", refHandlers::handleUpdateRef);
         router.delete("/refs/{name}", refHandlers::handleDeleteRef);
-        
+
         // HEAD endpoints
         router.get("/HEAD", refHandlers::handleGetHead);
         router.put("/HEAD", refHandlers::handleUpdateHead);
+
+        // Task 3: packfile endpoints
+        router.post("/pack", packfileHandler::handleUploadPack);
+        router.get("/pack", packfileHandler::handleGetPack);
+
+        // Task 5: Git smart HTTP protocol endpoints
+        router.get("/info/refs", gitProtocolHandler::handleInfoRefs);
+        router.post("/git-upload-pack", gitProtocolHandler::handleUploadPack);
+        router.post("/git-receive-pack", gitProtocolHandler::handleReceivePack);
+
+        // Tasks 1 & 6: maintenance + observability
+        router.get("/stats", maintenanceHandlers::handleStats);
+        router.get("/orphans", maintenanceHandlers::handleOrphans);
+        router.post("/gc", maintenanceHandlers::handleGc);
     }
     
     /**
@@ -145,12 +165,10 @@ public class HttpServer {
                 response = Response.notFound("Not Found: " + request.getPath());
             }
             
-            // Set connection header based on request
-            if (request.isKeepAlive()) {
-                response.setConnection("keep-alive");
-            } else {
-                response.setConnection("close");
-            }
+            // This server handles exactly one request per connection and then closes the
+            // socket, so we must advertise "close" unconditionally — claiming keep-alive and
+            // then dropping the connection makes strict clients (like git's libcurl) retry.
+            response.setConnection("close");
             
             // Write the response
             ResponseWriter.write(response, outputStream);

@@ -34,7 +34,12 @@ public class ResponseWriter {
         // Fix #14: always include Content-Length so HTTP/1.1 keep-alive clients know
         // when the body ends. Response constructors set it for string/byte bodies;
         // we only add it here when it was omitted (e.g. status-only responses).
-        if (response.getHeader("content-length") == null) {
+        // Chunked responses are the exception: framing comes from chunk headers instead.
+        if (response.isChunked()) {
+            if (response.getHeader("transfer-encoding") == null) {
+                outputStream.write("Transfer-Encoding: chunked\r\n".getBytes(StandardCharsets.UTF_8));
+            }
+        } else if (response.getHeader("content-length") == null) {
             int bodyLength = response.hasBody() ? response.getBody().length : 0;
             String clHeader = String.format("Content-Length: %d\r\n", bodyLength);
             outputStream.write(clHeader.getBytes(StandardCharsets.UTF_8));
@@ -53,7 +58,20 @@ public class ResponseWriter {
         outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
         
         // Write body if present
-        if (response.hasBody()) {
+        if (response.isChunked() && response.hasBody()) {
+            // Task 3: emit the body as HTTP/1.1 chunks — "<hex-size>\r\n<data>\r\n" per chunk,
+            // terminated by a zero-size chunk. 8 KB chunks keep memory flat and let clients
+            // (e.g. libcurl inside real Git) start processing before the payload completes.
+            byte[] bodyBytes = response.getBody();
+            final int chunkSize = 8192;
+            for (int offset = 0; offset < bodyBytes.length; offset += chunkSize) {
+                int len = Math.min(chunkSize, bodyBytes.length - offset);
+                outputStream.write(String.format("%x\r\n", len).getBytes(StandardCharsets.US_ASCII));
+                outputStream.write(bodyBytes, offset, len);
+                outputStream.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+            }
+            outputStream.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        } else if (response.hasBody()) {
             outputStream.write(response.getBody());
         }
         

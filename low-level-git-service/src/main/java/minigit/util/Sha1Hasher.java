@@ -40,11 +40,11 @@ public class Sha1Hasher {
     
     /**
      * Converts byte array to hexadecimal string.
-     * 
+     *
      * @param bytes the byte array to convert
      * @return hexadecimal string representation
      */
-    private static String bytesToHex(byte[] bytes) {
+    public static String toHex(byte[] bytes) {
         char[] hexChars = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
             int v = bytes[i] & 0xFF;
@@ -52,6 +52,35 @@ public class Sha1Hasher {
             hexChars[i * 2 + 1] = HEX_CHARS[v & 0x0F];
         }
         return new String(hexChars);
+    }
+
+    /**
+     * Converts a hexadecimal string into its raw byte representation.
+     * Used by the packfile codec, which stores hashes as raw 20-byte values.
+     *
+     * @param hex even-length hex string
+     * @return decoded bytes
+     * @throws IllegalArgumentException if the string is not valid hex
+     */
+    public static byte[] hexToBytes(String hex) {
+        if (hex == null || hex.length() % 2 != 0) {
+            throw new IllegalArgumentException("Invalid hex string");
+        }
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int high = Character.digit(hex.charAt(i * 2), 16);
+            int low = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (high < 0 || low < 0) {
+                throw new IllegalArgumentException("Invalid hex string: " + hex);
+            }
+            out[i] = (byte) ((high << 4) | low);
+        }
+        return out;
+    }
+
+    /** Legacy alias retained for internal callers. */
+    private static String bytesToHex(byte[] bytes) {
+        return toHex(bytes);
     }
     
     /**

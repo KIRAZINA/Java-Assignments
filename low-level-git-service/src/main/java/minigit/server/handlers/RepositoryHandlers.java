@@ -151,8 +151,8 @@ public class RepositoryHandlers {
             }
             
             String commitHash = repository.createCommit(treeHash, parentHash, author, message);
-            
-            return Response.created("Commit created: " + commitHash);
+
+            return Response.created("/", "Commit created: " + commitHash);
         } catch (Exception e) {
             return Response.internalServerError("Failed to create commit: " + e.getMessage());
         }
