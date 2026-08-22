@@ -1,10 +1,12 @@
 package app.validator;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.error.MarkedYAMLException;
 import org.yaml.snakeyaml.error.YAMLException;
+import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,15 +15,17 @@ import java.nio.file.Path;
 import java.util.Optional;
 
 /**
- * Validates JSON and YAML files before conversion.
+ * Validates JSON and YAML files before conversion, producing {@link ValidationError}s with
+ * exact line/column coordinates (Task 3).
  *
- * <p>Both methods return:
+ * <h2>Where the coordinates come from</h2>
  * <ul>
- *   <li>{@link Optional#empty()} — file is valid</li>
- *   <li>{@link Optional} containing an error message — file is invalid</li>
+ *   <li><b>Jackson</b> — {@link JsonProcessingException#getLocation()} exposes
+ *       {@code lineNr}/{@code columnNr} directly.</li>
+ *   <li><b>SnakeYAML</b> — {@link MarkedYAMLException#getProblemMark()} returns a {@code Mark}
+ *       whose line/column are 0-BASED, so we add 1 before reporting (parsers index from zero,
+ *       editors and humans from one).</li>
  * </ul>
- *
- * <p>Implementations are stateless and thread-safe.
  */
 public class FileValidator {
 
@@ -32,56 +36,64 @@ public class FileValidator {
     /**
      * Validates a JSON file.
      *
-     * @param path file to validate
-     * @return empty Optional on success, or an Optional with an error description
+     * @return empty Optional on success, or a structured error with source coordinates
      */
-    public Optional<String> validateJson(Path path) {
+    public Optional<ValidationError> validateJson(Path path) {
         if (!fileExistsAndNonEmpty(path)) {
-            return Optional.of("File does not exist or is empty: " + path);
+            return Optional.of(ValidationError.withoutPosition(
+                    name(path), "File does not exist or is empty"));
         }
 
         try (InputStream is = Files.newInputStream(path)) {
             jsonMapper.readTree(is);
             return Optional.empty();
-        } catch (com.fasterxml.jackson.core.JsonParseException e) {
-            String msg = String.format("Invalid JSON in '%s': %s (line %d, col %d)",
-                    path.getFileName(),
-                    e.getOriginalMessage(),
-                    e.getLocation().getLineNr(),
-                    e.getLocation().getColumnNr());
-            log.warn(msg);
-            return Optional.of(msg);
+        } catch (JsonProcessingException e) {
+            ValidationError error = new ValidationError(
+                    name(path),
+                    e.getLocation() != null ? e.getLocation().getLineNr() : 0,
+                    e.getLocation() != null ? e.getLocation().getColumnNr() : 0,
+                    e.getOriginalMessage());
+            log.warn("Invalid JSON in '{}': {} (line {}, col {})",
+                    error.file(), error.message(), error.line(), error.column());
+            return Optional.of(error);
         } catch (IOException e) {
-            String msg = "Could not read JSON file '" + path.getFileName() + "': " + e.getMessage();
-            log.warn(msg);
-            return Optional.of(msg);
+            return Optional.of(ValidationError.withoutPosition(
+                    name(path), "Could not read JSON file: " + e.getMessage()));
         }
     }
 
     /**
      * Validates a YAML file.
      *
-     * @param path file to validate
-     * @return empty Optional on success, or an Optional with an error description
+     * @return empty Optional on success, or a structured error with source coordinates
      */
-    public Optional<String> validateYaml(Path path) {
+    public Optional<ValidationError> validateYaml(Path path) {
         if (!fileExistsAndNonEmpty(path)) {
-            return Optional.of("File does not exist or is empty: " + path);
+            return Optional.of(ValidationError.withoutPosition(
+                    name(path), "File does not exist or is empty"));
         }
 
         Yaml yaml = new Yaml();
         try (InputStream is = Files.newInputStream(path)) {
             yaml.load(is);   // throws YAMLException on bad syntax
             return Optional.empty();
+        } catch (MarkedYAMLException e) {
+            // SnakeYAML's Mark is 0-based; convert to the 1-based numbers humans see in editors.
+            int line = e.getProblemMark() != null ? e.getProblemMark().getLine() + 1 : 0;
+            int column = e.getProblemMark() != null ? e.getProblemMark().getColumn() + 1 : 0;
+            String message = e.getProblem() != null ? e.getProblem() : e.getMessage();
+            ValidationError error = new ValidationError(name(path), line, column, message);
+            log.warn("Invalid YAML in '{}': {} (line {}, col {})",
+                    error.file(), error.message(), error.line(), error.column());
+            return Optional.of(error);
         } catch (YAMLException e) {
-            String msg = String.format("Invalid YAML in '%s': %s",
-                    path.getFileName(), e.getMessage());
-            log.warn(msg);
-            return Optional.of(msg);
+            // Rare: YAML failures without a problem mark.
+            ValidationError error = ValidationError.withoutPosition(name(path), e.getMessage());
+            log.warn("Invalid YAML in '{}': {}", error.file(), error.message());
+            return Optional.of(error);
         } catch (IOException e) {
-            String msg = "Could not read YAML file '" + path.getFileName() + "': " + e.getMessage();
-            log.warn(msg);
-            return Optional.of(msg);
+            return Optional.of(ValidationError.withoutPosition(
+                    name(path), "Could not read YAML file: " + e.getMessage()));
         }
     }
 
@@ -93,5 +105,9 @@ public class FileValidator {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    private static String name(Path path) {
+        return path != null && path.getFileName() != null ? path.getFileName().toString() : "";
     }
 }
