@@ -3,6 +3,7 @@ package minigit.core;
 import minigit.model.GitObject;
 import minigit.model.ObjectType;
 import minigit.util.CountingOutputStream;
+import minigit.util.Sha1Hasher;
 import minigit.util.StreamingSha1Hasher;
 
 import java.io.BufferedInputStream;
@@ -17,15 +18,17 @@ import java.io.UncheckedIOException;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
 /**
- * Minimal Git packfile codec (Task 3) — write and read v2 packfiles containing
- * full (non-delta) objects of type commit, tree, or blob.
+ * Minimal Git packfile codec (Task 3) — read and write v2 packfiles containing
+ * commit, tree, and blob objects, including both Git delta encodings.
  *
  * <h2>Packfile layout</h2>
  * <pre>
@@ -41,15 +44,18 @@ import java.util.zip.Inflater;
  * <h2>Streaming</h2>
  * <p>The reader consumes an {@link InputStream} directly. It never buffers the raw
  * packfile: each entry is inflated through a fixed 64&nbsp;KB zlib buffer and handed to
- * the caller as it is decoded. The writer mirrors this by emitting header bytes and
- * deflated data straight into an {@link OutputStream}. The SHA-1 trailer is calculated
- * incrementally in both directions. {@code readPack(byte[])} and {@code writePack(List)}
- * remain as convenience wrappers for small in-memory tests.</p>
+ * the caller once it is fully reconstructed. The writer mirrors this by emitting header
+ * bytes and deflated data straight into an {@link OutputStream}. The SHA-1 trailer is
+ * calculated incrementally in both directions. {@code readPack(byte[])} and
+ * {@code writePack(List)} remain as convenience wrappers for small in-memory tests.</p>
  *
  * <h2>Delta compression</h2>
- * <p>Real packfiles also contain OBJ_OFS_DELTA (6) and OBJ_REF_DELTA (7) entries that store
- * diffs against other objects. They are deliberately out of scope here — every entry we emit or
- * accept is a full object, which is exactly what a fresh {@code git init} + first push produces.</p>
+ * <p>Incoming packs may contain OBJ_OFS_DELTA (6) and OBJ_REF_DELTA (7) entries. An OFS
+ * delta names its base by a backwards byte offset in this pack; a REF delta names it by a
+ * 20-byte SHA-1 that may occur earlier in this pack or in an attached {@link ObjectStore}.
+ * Both are inflated as delta instruction streams, applied with {@link DeltaDecoder}, and
+ * exposed to the caller as ordinary commit/tree/blob objects. The writer still emits full
+ * objects, which keeps this server's upload path simple and universally readable.</p>
  */
 public final class PackfileParser {
 
@@ -62,10 +68,14 @@ public final class PackfileParser {
     /** SHA-1 always hashes the 20 bytes of the trailer separately. */
     private static final int HASH_TAIL_SIZE = TRAILER_SIZE;
 
-    /** Git wire codes for the three supported full-object types. */
+    /** Git wire codes for the three full-object types. */
     public static final int OBJ_COMMIT = 1;
     public static final int OBJ_TREE = 2;
     public static final int OBJ_BLOB = 3;
+    /** Delta entry that names its base by a backwards byte offset in this pack. */
+    public static final int OBJ_OFS_DELTA = 6;
+    /** Delta entry that names its base by the SHA-1 of an earlier or already-stored object. */
+    public static final int OBJ_REF_DELTA = 7;
 
     private PackfileParser() {
     }
@@ -237,25 +247,56 @@ public final class PackfileParser {
 
     /**
      * Parses a packfile back into objects. Verifies magic, version and the SHA-1 trailer,
-     * then inflates each entry. Delta entries are rejected with a descriptive error.
+     * then inflates each entry and resolves deltas. The returned list contains fully
+     * reconstructed objects, never delta placeholders.
      *
      * @param pack packfile bytes
      * @return decoded objects in pack order
      * @throws IllegalArgumentException on any structural problem
      */
     public static List<GitObject> readPack(byte[] pack) {
+        return readPack(pack, (BaseObjectResolver) null);
+    }
+
+    /**
+     * Parses an in-memory packfile, resolving REF deltas against earlier pack entries and
+     * then against {@code baseStore} for thin-pack bases.
+     *
+     * @param pack      packfile bytes
+     * @param baseStore completed object store used for external REF-delta bases
+     * @return decoded objects in pack order
+     * @throws IllegalArgumentException on any structural problem
+     */
+    public static List<GitObject> readPack(byte[] pack, ObjectStore baseStore) {
+        Objects.requireNonNull(baseStore, "baseStore");
+        return readPack(pack, baseStore::retrieve);
+    }
+
+    /**
+     * Parses an in-memory packfile with an explicit external REF-delta base lookup.
+     *
+     * @param pack         packfile bytes
+     * @param baseResolver resolver for REF-delta bases not present earlier in this pack,
+     *                     or {@code null} to disable external lookup
+     * @return decoded objects in pack order
+     * @throws IllegalArgumentException on any structural problem
+     */
+    public static List<GitObject> readPack(byte[] pack, BaseObjectResolver baseResolver) {
         if (pack == null || pack.length < 12 + TRAILER_SIZE) {
             throw new IllegalArgumentException("Packfile too small");
         }
         try {
-            return readPack(new ByteArrayInputStream(pack));
+            List<GitObject> result = new ArrayList<>();
+            readPack(new ByteArrayInputStream(pack), result::add, baseResolver);
+            return result;
         } catch (IOException e) {
             throw new IllegalArgumentException("Malformed packfile", e);
         }
     }
 
     /**
-     * Parses a packfile directly from a stream. No raw-pack buffer is allocated.
+     * Parses a packfile directly from a stream. No raw-pack buffer is allocated, but
+     * decoded objects are retained so later OFS/REF deltas can use them as bases.
      *
      * @param input packfile source (not closed)
      * @return decoded objects in pack order
@@ -264,20 +305,53 @@ public final class PackfileParser {
      */
     public static List<GitObject> readPack(InputStream input) throws IOException {
         List<GitObject> result = new ArrayList<>();
-        readPack(input, result::add);
+        readPack(input, result::add, null);
         return result;
     }
 
-    /** Receives each decoded object as soon as its entry has been inflated. */
+    /**
+     * Streams a packfile while resolving external REF-delta bases from an object store.
+     *
+     * @param input     packfile source (not closed)
+     * @param baseStore completed object store used for thin-pack bases
+     * @return decoded objects in pack order
+     * @throws IOException              if the source fails
+     * @throws IllegalArgumentException on structural or checksum errors
+     */
+    public static List<GitObject> readPack(InputStream input, ObjectStore baseStore) throws IOException {
+        Objects.requireNonNull(baseStore, "baseStore");
+        List<GitObject> result = new ArrayList<>();
+        readPack(input, result::add, baseStore::retrieve);
+        return result;
+    }
+
+    /** Receives each decoded object as soon as its entry has been inflated and resolved. */
     @FunctionalInterface
     public interface EntryConsumer {
         void accept(GitObject object) throws IOException;
     }
 
+    /** Resolves a REF-delta base that is not present earlier in the same pack. */
+    @FunctionalInterface
+    public interface BaseObjectResolver {
+        /**
+         * @param hash 40-character hexadecimal base object hash
+         * @return the base object, or {@code null} when it is not stored
+         * @throws IOException if the backing store cannot be read
+         */
+        GitObject resolve(String hash) throws IOException;
+    }
+
     /**
      * Streams a packfile, passing each fully inflated object to {@code consumer} before
-     * reading the next entry. This keeps at most one object plus one 64&nbsp;KB zlib
-     * buffer live, even for a pack containing thousands of objects.
+     * reading the next entry. The raw packfile is never buffered in full: transport bytes
+     * flow through fixed 64&nbsp;KB buffers.
+     *
+     * <p>OFS deltas need base objects by pack offset and REF deltas need them by SHA-1,
+     * so the parser retains a map of already-decoded objects until the pack ends. Memory is
+     * therefore proportional to the decoded object contents, not to the compressed pack
+     * size. Full objects are emitted to the consumer immediately; delta entries are emitted
+     * after their base is found and the patch is applied.</p>
      *
      * <p>The SHA-1 trailer can only be checked after all entries have been consumed, so
      * a consumer may observe objects before a checksum failure is reported. Callers that
@@ -290,6 +364,21 @@ public final class PackfileParser {
      * @throws IllegalArgumentException on structural or checksum errors
      */
     public static void readPack(InputStream input, EntryConsumer consumer) throws IOException {
+        readPack(input, consumer, null);
+    }
+
+    /**
+     * Streams a packfile with optional external REF-delta base resolution.
+     *
+     * @param input        packfile source (not closed)
+     * @param consumer     called once per decoded object
+     * @param baseResolver resolver for thin-pack REF bases, or {@code null} to allow only
+     *                     bases present earlier in this pack
+     * @throws IOException              if the source, resolver, or consumer fails
+     * @throws IllegalArgumentException on structural or checksum errors
+     */
+    public static void readPack(InputStream input, EntryConsumer consumer,
+                                BaseObjectResolver baseResolver) throws IOException {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(consumer, "consumer");
 
@@ -299,7 +388,7 @@ public final class PackfileParser {
         InputStream buffered = input instanceof BufferedInputStream
                 ? input : new BufferedInputStream(input, BUFFER_SIZE);
         TrailingDigestInputStream hashing = new TrailingDigestInputStream(buffered);
-        PushbackInputStream in = new PushbackInputStream(hashing, BUFFER_SIZE);
+        PackInput in = new PackInput(hashing, BUFFER_SIZE);
 
         byte[] header = new byte[12];
         if (!readFully(in, header, 0, header.length)) {
@@ -318,18 +407,69 @@ public final class PackfileParser {
             throw new IllegalArgumentException("Invalid object count: " + Integer.toUnsignedString(count));
         }
 
+        Map<Long, GitObject> objectsByOffset = new HashMap<>();
+        Map<String, GitObject> objectsByHash = new HashMap<>();
+
         for (int i = 0; i < count; i++) {
+            long entryStart = in.position();
             EntryHeader entry = readEntryHeader(in);
-            if (entry.typeCode() == 6 || entry.typeCode() == 7) {
-                throw new IllegalArgumentException(
-                        "Delta objects (OFS/REF) are not supported by this packfile reader");
-            }
             if (entry.size() < 0 || entry.size() > Integer.MAX_VALUE) {
                 throw new IllegalArgumentException("Pack object too large: " + entry.size());
             }
-            ObjectType type = codeToType(entry.typeCode());
-            byte[] content = inflateEntry(in, entry.size());
-            consumer.accept(new GitObject(type, content));
+
+            GitObject object;
+            switch (entry.typeCode()) {
+                case OBJ_COMMIT, OBJ_TREE, OBJ_BLOB -> {
+                    ObjectType type = codeToType(entry.typeCode());
+                    byte[] content = inflateEntry(in, entry.size());
+                    object = new GitObject(type, content);
+                }
+                case OBJ_OFS_DELTA -> {
+                    long distance = readOfsDeltaDistance(in);
+                    if (distance <= 0 || distance > entryStart) {
+                        throw new IllegalArgumentException(
+                                "Invalid OFS_DELTA base distance " + distance
+                                        + " at pack offset " + entryStart);
+                    }
+                    long baseOffset = entryStart - distance;
+                    GitObject base = objectsByOffset.get(baseOffset);
+                    if (base == null) {
+                        throw new IllegalArgumentException(
+                                "Missing OFS_DELTA base at pack offset " + baseOffset);
+                    }
+                    byte[] delta = inflateEntry(in, entry.size());
+                    object = new GitObject(base.getType(), DeltaDecoder.apply(base.getContent(), delta));
+                }
+                case OBJ_REF_DELTA -> {
+                    byte[] rawHash = new byte[20];
+                    if (!readFully(in, rawHash, 0, rawHash.length)) {
+                        throw new IllegalArgumentException(
+                                "Packfile truncated: expected REF_DELTA base hash");
+                    }
+                    String baseHash = Sha1Hasher.toHex(rawHash);
+                    GitObject base = objectsByHash.get(baseHash);
+                    if (base == null && baseResolver != null) {
+                        base = baseResolver.resolve(baseHash);
+                    }
+                    if (base == null) {
+                        throw new IllegalArgumentException(
+                                "Missing REF_DELTA base object " + baseHash);
+                    }
+                    if (!baseHash.equals(base.getHash())) {
+                        throw new IllegalArgumentException(
+                                "REF_DELTA resolver returned wrong object: expected "
+                                        + baseHash + ", got " + base.getHash());
+                    }
+                    byte[] delta = inflateEntry(in, entry.size());
+                    object = new GitObject(base.getType(), DeltaDecoder.apply(base.getContent(), delta));
+                }
+                default -> throw new IllegalArgumentException(
+                        "Unsupported pack entry type: " + entry.typeCode());
+            }
+
+            objectsByOffset.put(entryStart, object);
+            objectsByHash.putIfAbsent(object.getHash(), object);
+            consumer.accept(object);
         }
 
         byte[] actualTrailer = new byte[TRAILER_SIZE];
@@ -344,6 +484,30 @@ public final class PackfileParser {
         if (!java.util.Arrays.equals(expectedTrailer, actualTrailer)) {
             throw new IllegalArgumentException("Packfile checksum mismatch");
         }
+    }
+
+    /**
+     * Reads Git's OFS_DELTA distance varint. The value is the number of bytes to subtract
+     * from the position of the current entry header to reach the base entry.
+     */
+    private static long readOfsDeltaDistance(PackInput in) throws IOException {
+        int b = in.read();
+        if (b == -1) {
+            throw new IllegalArgumentException("Packfile truncated: expected OFS_DELTA base");
+        }
+        long distance = b & 0x7F;
+        int groups = 1;
+        while ((b & 0x80) != 0) {
+            b = in.read();
+            if (b == -1) {
+                throw new IllegalArgumentException("Packfile truncated: expected OFS_DELTA base");
+            }
+            if (groups++ >= 10 || distance > (Long.MAX_VALUE >> 7) - 1) {
+                throw new IllegalArgumentException("OFS_DELTA base offset overflow");
+            }
+            distance = ((distance + 1) << 7) | (b & 0x7F);
+        }
+        return distance;
     }
 
     /** Parsed entry header: type code, uncompressed size, offset after the header. */
@@ -497,6 +661,54 @@ public final class PackfileParser {
             total += n;
         }
         return true;
+    }
+
+    /**
+     * Pushback stream that also tracks the logical pack byte position. Inflater read-ahead
+     * is unread through this class, so the position at an entry boundary is exact even when
+     * the underlying transport has buffered more bytes.
+     */
+    private static final class PackInput extends PushbackInputStream {
+
+        private long position;
+
+        private PackInput(InputStream in, int pushbackSize) {
+            super(in, pushbackSize);
+        }
+
+        private long position() {
+            return position;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b != -1) {
+                position++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                position += n;
+            }
+            return n;
+        }
+
+        @Override
+        public void unread(int b) throws IOException {
+            super.unread(b);
+            position--;
+        }
+
+        @Override
+        public void unread(byte[] b, int off, int len) throws IOException {
+            super.unread(b, off, len);
+            position -= len;
+        }
     }
 
     /**

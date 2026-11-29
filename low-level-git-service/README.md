@@ -11,7 +11,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 
 ## Project Status
 
-### ✅ Working (128/128 tests):
+### ✅ Working (142/142 tests):
 - PathUtils: path management
 - Sha1Hasher: SHA-1 hashing
 - ObjectStore: content-addressed object storage
@@ -22,6 +22,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 - WALParserTest: tail truncation, NUL padding, fatal middle corruption, valid-prefix preservation
 - RepositoryConcurrencyTest: parallel transactions, GC writer priority, exclusive sweep, bounded wait, lock release
 - PackfileStreamingTest: large pack streaming, chunked HTTP requests/responses, SHA-1 trailer verification
+- DeltaResolutionTest: copy/insert decoding, OFS/REF reconstruction, delta chains, malformed patches
 - GitProtocolErrorTest: pkt-line ERR framing, sanitized diagnostics, 400/404/415 boundaries, native Git error display
 
 ## Quick Start
@@ -82,6 +83,38 @@ consumed but before the caller applies ref updates.
   `ResponseWriter` emits chunks of at most 64 KB and always terminates the response with the zero
   chunk; no `Content-Length` is sent for these responses.
 - **Buffers:** zlib inflation/deflation, pack copying, and body copying share a 64 KB limit.
+
+## Delta Objects (`OFS_DELTA` / `REF_DELTA`)
+
+Real Git push clients often compress a new object as a delta rather than a full object.
+`PackfileParser` now resolves both delta encodings while streaming:
+
+- `DeltaDecoder` parses Git's base-size/target-size varints and applies copy/insert
+  instructions. Copy offset and size fields are selected by the opcode bits; a decoded copy
+  size of zero means 64 KiB. It rejects base-size mismatches, out-of-range copies, target
+  overruns/underruns, truncated fields, zero-length inserts, and malformed varints with
+  `IllegalArgumentException`.
+- `OBJ_OFS_DELTA` encodes a backwards distance from the current entry header. A position-
+  tracking pushback stream (`PackInput`) keeps exact logical pack offsets even though zlib
+  reads ahead, and resolved objects are indexed by entry offset. That supports multi-object
+  chains such as a delta of a delta.
+- `OBJ_REF_DELTA` carries a 20-byte SHA-1. The parser first looks in a by-hash index of
+  objects already decoded from this pack, then calls an optional `BaseObjectResolver`; the
+  receive-pack path supplies `ObjectStore::retrieve`, so thin packs with bases already on
+  the server work. Resolved targets are handed to the entry consumer, which stores them.
+- **Memory:** transport, zlib, and copy buffers stay at 64 KiB and the raw pack is never
+  materialized. Resolving arbitrary deltas requires maps of already-decoded objects by pack
+  offset and by hash, so memory grows with the inflated objects in the current pack, not with
+  the compressed pack size. `readPack(byte[])` naturally keeps its input and result in heap;
+  the streaming overloads avoid a second raw copy. The pack writer still emits full objects,
+  keeping the upload path simple.
+- A malformed delta or missing base is reported as `unpack failed` by receive-pack; a delta
+  is never exposed as a partial object.
+
+`DeltaResolutionTest` covers known-buffer copy/insert patches, multi-byte copy fields, the
+64 KiB copy special case, OFS chains, REF bases in the same pack, REF bases in `ObjectStore`,
+streaming storage, and malformed patches/base references. `GitProtocolTest` also performs a
+real Git second push and re-clone, exercising Git's own delta packing end to end.
 
 ## Smart-Protocol Errors and HTTP Status Boundaries
 

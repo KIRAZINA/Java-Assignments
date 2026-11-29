@@ -48,7 +48,7 @@ public class PackfileHandler {
             PackfileParser.readPack(counted, obj -> {
                 store.store(obj);
                 hashes.append(obj.getHash()).append('\n');
-            });
+            }, store::retrieve);
             repository.getMetrics().recordPackfileParsed();
             return Response.ok("text/plain", hashes.toString());
         } catch (IllegalArgumentException | IOException e) {

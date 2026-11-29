@@ -342,7 +342,7 @@ public class GitProtocolHandler {
                 packStream.unread(first);
                 try {
                     ObjectStore store = repository.getObjectStore();
-                    PackfileParser.readPack(packStream, store::store);
+                    PackfileParser.readPack(packStream, store::store, store::retrieve);
                     repository.getMetrics().recordPackfileParsed();
                 } catch (IllegalArgumentException | IOException e) {
                     return receivePackReport("unpack failed: " + describeError(e), List.of());

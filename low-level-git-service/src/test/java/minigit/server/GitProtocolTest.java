@@ -236,6 +236,56 @@ public class GitProtocolTest {
         assertEquals("hello from real git\n", checkedOut);
     }
 
+    /**
+     * A second push of a large, barely-changed file makes Git send delta-compressed
+     * objects (often a thin pack with REF deltas). The push and a fresh clone must both
+     * succeed, proving that receive-pack reconstructed every delta before updating the ref.
+     */
+    @Test
+    public void testRealGitSecondPushWithDeltaPack() throws Exception {
+        assumeTrue(gitAvailable(), "git binary not available");
+
+        Path work = Files.createTempDirectory("minigit-delta-e2e");
+        String url = h.baseUrl() + "/";
+        ExecResult clone = exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo");
+        assertEquals(0, clone.exitCode(), () -> "initial clone failed: " + clone.output());
+
+        Path repo = work.resolve("repo");
+        StringBuilder content = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            content.append("line ").append(i)
+                    .append(" alpha beta gamma delta epsilon\n");
+        }
+        Files.writeString(repo.resolve("large.txt"), content.toString());
+        assertEquals(0, exec(repo, "git", "add", "large.txt").exitCode());
+        ExecResult first = exec(repo, "git", "-c", "user.email=t@e.com",
+                "-c", "user.name=T", "commit", "-m", "large initial file");
+        assertEquals(0, first.exitCode(), () -> "first commit failed: " + first.output());
+        ExecResult firstPush = exec(repo, "git", "push", "origin", "main");
+        assertEquals(0, firstPush.exitCode(), () -> "first push failed: " + firstPush.output());
+
+        String changed = content.toString().replace(
+                "line 2000 alpha beta gamma delta epsilon",
+                "line 2000 alpha beta gamma delta EPSILON-changed");
+        Files.writeString(repo.resolve("large.txt"), changed);
+        assertEquals(0, exec(repo, "git", "add", "large.txt").exitCode());
+        ExecResult second = exec(repo, "git", "-c", "user.email=t@e.com",
+                "-c", "user.name=T", "commit", "-m", "small change to large file");
+        assertEquals(0, second.exitCode(), () -> "second commit failed: " + second.output());
+        ExecResult secondPush = exec(repo, "git", "push", "origin", "main");
+        assertEquals(0, secondPush.exitCode(), () -> "delta push failed: " + secondPush.output());
+
+        ExecResult clone2 = exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo2");
+        assertEquals(0, clone2.exitCode(), () -> "clone after delta push failed: " + clone2.output());
+        String checkedOut = Files.readString(work.resolve("repo2/large.txt"))
+                .replace("\r\n", "\n");
+        assertTrue(checkedOut.contains("EPSILON-changed"),
+                "clone must contain the changed line");
+        assertEquals(changed, checkedOut);
+    }
+
     // ==================== helpers ====================
 
     /** Stores a blob through PUT /objects and returns its hash. */
