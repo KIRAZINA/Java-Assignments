@@ -11,12 +11,16 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 
 ## Project Status
 
-### ✅ Working (68/68 tests):
+### ✅ Working (110/110 tests):
 - PathUtils: path management
 - Sha1Hasher: SHA-1 hashing
-- ObjectStore: object storage
-- RefManager: reference management
-- IntegrationTest: HTTP endpoints
+- ObjectStore: content-addressed object storage
+- RefManager: reference management and CAS updates
+- TransactionManager: WAL atomicity, strict parsing, crash recovery, checkpointing, garbage collection
+- HTTP endpoints: objects, refs, commits, packfiles, smart Git protocol
+- CheckpointTest: compaction, crash-safe replacement, periodic scheduling, recovery truncation
+- WALParserTest: tail truncation, NUL padding, fatal middle corruption, valid-prefix preservation
+- RepositoryConcurrencyTest: parallel transactions, GC writer priority, exclusive sweep, bounded wait, lock release
 
 ## Quick Start
 
@@ -36,8 +40,12 @@ curl http://localhost:8080/status
 ## Architecture
 
 ```
-HTTP Server → Router → Handlers → Core (ObjectStore, RefManager) → File System
+HTTP Server → Router → Handlers → Core (ObjectStore, RefManager, TransactionManager) → File System
 ```
+
+The committed repository state lives in the object store and ref files. The write-ahead log at
+`.mini-git/transactions/wal.log` records transactional intent; a checkpoint compacts it to only
+the work that may still need to be rolled back.
 
 ## Endpoints
 
@@ -60,8 +68,55 @@ For a pure REST workflow, use:
 - **Incoming requests:** Supported (parsed manually in `RequestParser`)
 - **Outgoing responses:** Not supported (all responses use `Content-Length`)
 
+## Transactions, WAL, and Checkpoints
+
+`POST /commit` runs through `TransactionManager`: it appends `BEGIN`, records the object write and
+HEAD move, and only then appends the `COMMIT` success barrier. Each record is flushed before the
+operation continues.
+
+On startup, `Repository.initialize()` replays the WAL. Any transaction without a `COMMIT` record —
+including one that ended with `ABORT` — has its ref changes undone (CAS-guarded) and its unreachable
+objects deleted. Recovery holds the append lock for the whole scan/rollback/truncate sequence, so no
+new transaction can interleave.
+
+`WalParser` validates every record's command, exact token count, transaction id, object hashes, and
+ref names. A crash can leave an unterminated final line, a partial token, or trailing NUL padding;
+recovery truncates only that damaged tail to the last complete record boundary and replays the valid
+prefix. Corruption followed by another non-blank record is fatal: recovery throws
+`WALCorruptedException` with the file, line, and record preview, and repository initialization stops.
+Skipping such a record could hide a `COMMIT` or an undo, so fail-closed is the only safe choice.
+
+A checkpoint compacts the WAL to only the transactions that still need rollback: open and aborted
+transactions. Records belonging to committed transactions are dropped. The replacement is
+crash-safe: the new log is written to `wal.log.checkpoint.tmp`, forced, and atomically renamed over
+the old log. A malformed log or a partial final record causes the checkpoint to be refused rather
+than silently discarding rollback data; only startup recovery repairs a damaged tail. An advisory
+`checkpoint.properties` file records the sequence, reason, counts, and sizes.
+
+The HTTP server starts a daemon checkpoint thread with a 60-second default interval and stops it
+before shutting down. Recovery also truncates the WAL after a successful rollback, so a clean
+restart is O(1) and a crash replays only work since the last checkpoint.
+
+### Concurrency control with GC
+
+`Repository` owns a fair `RepositoryLockManager` shared by `ObjectStore`, `RefManager`, and
+`TransactionManager`. Transactions take the **shared read lock** from `BEGIN` through
+`COMMIT`/`ABORT`/close, so concurrent object writes and ref updates run in parallel. Reachability
+GC takes the **exclusive write lock**, waiting for all active transactions to drain and preventing
+new ones from acquiring the lock until the sweep finishes. The fair queue prevents GC starvation;
+every acquisition has a bounded 30-second wait and fails with `RepositoryLockTimeoutException`
+rather than hanging forever. Direct `/objects` and `/refs` operations also take the read lock for
+their individual operation.
+
 ## Known Limitations
-- **No atomic transactions:** Object write and ref update are separate operations. A crash between them leaves an orphan object (unreachable but harmless, identical to Git's own behavior before garbage collection).
+- **Object payload durability:** WAL records and ref updates are forced, but `ObjectStore` publishes
+  object content without an explicit file fsync. A process crash is covered; sudden power loss may
+  lose the most recent object payload even though its deterministic content hash allows it to be
+  recreated or re-fetched.
+- **Checkpoint is WAL compaction, not a repository snapshot:** committed objects and refs are
+  already materialized on disk, so the checkpoint does not copy them.
+- **Direct endpoints bypass the transaction:** `PUT /objects` and `PUT /refs/{name}` are individual
+  operations; `POST /commit` is the composite atomic path.
 - **Hexagonal Architecture:** Currently uses a layered architecture where handlers depend directly on the concrete `Repository` class rather than interfaces.
 
 ## Project Goal

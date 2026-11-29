@@ -26,8 +26,9 @@ import minigit.util.StreamingSha1Hasher;
  * exists-check / temp-write / move sequence and could observe a half-written file. We guard each
  * hash with its own monitor obtained from a {@link ConcurrentHashMap} — this is classic
  * <em>lock striping by key</em>: writes to different hashes proceed fully in parallel, only
- * writers of the identical hash serialize. Reads stay lock-free because the on-disk rename is
- * atomic, so a reader either sees the old file or the complete new one.</p>
+ * writers of the identical hash serialize. All operations also take the repository's shared
+ * read lock, so a concurrent GC write lock cannot unlink a file while a reader is using it;
+ * reads still proceed in parallel with one another.</p>
  *
  * <h2>Streaming ingestion (Task 2)</h2>
  * <p>{@link #storeBlobStreaming(InputStream, long)} never materializes the payload in memory:
@@ -43,6 +44,8 @@ public class ObjectStore {
     private final StorageMetrics metrics;
     /** Per-hash lock striping map (Task 4). */
     private final ConcurrentHashMap<String, Object> objectLocks = new ConcurrentHashMap<>();
+    /** Shared repository barrier: object writes/reads are readers, GC is the writer. */
+    private final RepositoryLockManager lockManager;
 
     /**
      * Creates an ObjectStore for the given repository.
@@ -60,9 +63,26 @@ public class ObjectStore {
      * @param metrics shared metrics collector
      */
     public ObjectStore(Path gitRoot, StorageMetrics metrics) {
-        this.gitRoot = gitRoot;
+        this(gitRoot, metrics, new RepositoryLockManager());
+    }
+
+    /**
+     * Creates an ObjectStore sharing the repository-wide read/write barrier.
+     *
+     * @param gitRoot     repository root
+     * @param metrics     shared metrics collector
+     * @param lockManager barrier shared with the ref manager, transactions, and GC
+     */
+    public ObjectStore(Path gitRoot, StorageMetrics metrics, RepositoryLockManager lockManager) {
+        this.gitRoot = java.util.Objects.requireNonNull(gitRoot, "gitRoot");
         this.objectsDir = gitRoot.resolve(".mini-git").resolve("objects");
-        this.metrics = metrics;
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
+        this.lockManager = java.util.Objects.requireNonNull(lockManager, "lockManager");
+    }
+
+    /** @return the shared repository lock manager. */
+    public RepositoryLockManager getLockManager() {
+        return lockManager;
     }
 
     public StorageMetrics getMetrics() {
@@ -81,6 +101,12 @@ public class ObjectStore {
      * @throws RuntimeException if storage fails
      */
     public void store(GitObject object) {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireReadLock()) {
+            storeLocked(object);
+        }
+    }
+
+    private void storeLocked(GitObject object) {
         String hash = object.getHash();
         Path objectPath = PathUtils.getObjectPath(gitRoot, hash);
 
@@ -137,6 +163,12 @@ public class ObjectStore {
      * @throws IllegalArgumentException if the upload exceeds maxBytes
      */
     public String storeBlobStreaming(InputStream body, long maxBytes) throws IOException {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireReadLock()) {
+            return storeBlobStreamingLocked(body, maxBytes);
+        }
+    }
+
+    private String storeBlobStreamingLocked(InputStream body, long maxBytes) throws IOException {
         PathUtils.ensureDirectoryExists(objectsDir);
         Path temp = Files.createTempFile(objectsDir, "upload-", ".tmp");
         long size = 0;
@@ -213,6 +245,10 @@ public class ObjectStore {
      * @throws RuntimeException if retrieval or integrity check fails
      */
     public GitObject retrieve(String hash) {
+        return lockManager.withReadLock(() -> retrieveLocked(hash));
+    }
+
+    private GitObject retrieveLocked(String hash) {
         if (!Sha1Hasher.isValidHash(hash)) {
             return null;
         }
@@ -244,10 +280,12 @@ public class ObjectStore {
      * Checks if an object exists in the store.
      */
     public boolean exists(String hash) {
-        if (!Sha1Hasher.isValidHash(hash)) {
-            return false;
-        }
-        return PathUtils.getObjectPath(gitRoot, hash).toFile().exists();
+        return lockManager.withReadLock(() -> {
+            if (!Sha1Hasher.isValidHash(hash)) {
+                return false;
+            }
+            return PathUtils.getObjectPath(gitRoot, hash).toFile().exists();
+        });
     }
 
     /**
@@ -256,6 +294,10 @@ public class ObjectStore {
      * @return true if the object was deleted, false if it didn't exist
      */
     public boolean delete(String hash) {
+        return lockManager.withReadLock(() -> deleteLocked(hash));
+    }
+
+    private boolean deleteLocked(String hash) {
         if (!Sha1Hasher.isValidHash(hash)) {
             return false;
         }
@@ -274,6 +316,10 @@ public class ObjectStore {
      * @return the raw object bytes, or null if not found
      */
     public byte[] getRawBytes(String hash) {
+        return lockManager.withReadLock(() -> getRawBytesLocked(hash));
+    }
+
+    private byte[] getRawBytesLocked(String hash) {
         if (!Sha1Hasher.isValidHash(hash)) {
             return null;
         }
@@ -313,6 +359,10 @@ public class ObjectStore {
      * @return list of 40-character hex hashes
      */
     public List<String> listAllHashes() {
+        return lockManager.withReadLock(this::listAllHashesLocked);
+    }
+
+    private List<String> listAllHashesLocked() {
         List<String> hashes = new ArrayList<>();
         if (!Files.exists(objectsDir)) {
             return hashes;
@@ -349,6 +399,10 @@ public class ObjectStore {
      * Computes storage analytics by walking the objects directory once.
      */
     public StorageAnalytics analyze() {
+        return lockManager.withReadLock(this::analyzeLocked);
+    }
+
+    private StorageAnalytics analyzeLocked() {
         long count = 0;
         long total = 0;
         long largest = 0;
@@ -388,6 +442,10 @@ public class ObjectStore {
      * @return count of objects failing either format or structural checks
      */
     public int validateIntegrity() {
+        return lockManager.withReadLock(this::validateIntegrityLocked);
+    }
+
+    private int validateIntegrityLocked() {
         if (!Files.exists(objectsDir)) {
             return 0;
         }

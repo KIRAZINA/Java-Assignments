@@ -121,6 +121,8 @@ public class HttpServer {
         // Fix #15: fixed-size thread pool prevents unbounded thread creation.
         threadPool = Executors.newFixedThreadPool(MAX_THREADS);
         running = true;
+        // Compact committed WAL history while the server is idle; daemon thread, stopped below.
+        repository.startCheckpointing();
         System.out.println("Mini-Git HTTP Server started on port " + port);
         System.out.println("Repository: " + repository.getGitRoot());
         System.out.println("Available endpoints:");
@@ -197,6 +199,7 @@ public class HttpServer {
      */
     public void stop() {
         running = false;
+        repository.stopCheckpointing();
         // Fix §1.9: close all active client sockets immediately to unblock
         // threads stuck in socket.read() (which ignores Thread.interrupt()).
         for (Socket s : activeConnections) {

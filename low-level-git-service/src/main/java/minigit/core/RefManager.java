@@ -32,6 +32,9 @@ import minigit.util.Sha1Hasher;
  * </ol>
  * This mirrors what real Git does with {@code refs/heads/*} lockfiles
  * ({@code .lock} suffix + rename) and what CAS loops do inside databases.
+ *
+ * <p>Ref operations hold the repository's shared read lock. A GC write lock therefore waits for
+ * in-flight ref changes and prevents new changes from racing the reachability snapshot.</p>
  */
 public class RefManager {
 
@@ -47,6 +50,8 @@ public class RefManager {
      */
     private final java.util.concurrent.ConcurrentHashMap<String, Object> refLocks =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** Shared repository barrier: ref writes/reads are readers, GC is the writer. */
+    private final RepositoryLockManager lockManager;
 
     /**
      * Creates a RefManager for the given repository.
@@ -61,10 +66,27 @@ public class RefManager {
      * Creates a RefManager that reports into a shared metrics registry.
      */
     public RefManager(Path gitRoot, StorageMetrics metrics) {
-        this.gitRoot = gitRoot;
+        this(gitRoot, metrics, new RepositoryLockManager());
+    }
+
+    /**
+     * Creates a RefManager sharing the repository-wide read/write barrier.
+     *
+     * @param gitRoot     repository root
+     * @param metrics     shared metrics collector
+     * @param lockManager barrier shared with the object store, transactions, and GC
+     */
+    public RefManager(Path gitRoot, StorageMetrics metrics, RepositoryLockManager lockManager) {
+        this.gitRoot = java.util.Objects.requireNonNull(gitRoot, "gitRoot");
         this.refsDir = gitRoot.resolve(".mini-git").resolve("refs");
         this.headPath = gitRoot.resolve(".mini-git").resolve("HEAD");
-        this.metrics = metrics;
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
+        this.lockManager = java.util.Objects.requireNonNull(lockManager, "lockManager");
+    }
+
+    /** @return the shared repository lock manager. */
+    public RepositoryLockManager getLockManager() {
+        return lockManager;
     }
 
     public StorageMetrics getMetrics() {
@@ -78,6 +100,12 @@ public class RefManager {
      * @throws RuntimeException if storage fails
      */
     public void storeRef(Ref ref) {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireReadLock()) {
+            storeRefLocked(ref);
+        }
+    }
+
+    private void storeRefLocked(Ref ref) {
         String normalizedName = normalizeRefName(ref.getName());
         if (!PathUtils.isValidRefName(normalizedName)) {
             throw new IllegalArgumentException("Invalid ref name: " + ref.getName());
@@ -108,6 +136,12 @@ public class RefManager {
      * @throws IllegalArgumentException if the ref name or hash is invalid
      */
     public boolean updateRefIfCurrent(String refName, String expectedOldHash, String newHash) {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireReadLock()) {
+            return updateRefIfCurrentLocked(refName, expectedOldHash, newHash);
+        }
+    }
+
+    private boolean updateRefIfCurrentLocked(String refName, String expectedOldHash, String newHash) {
         // Git's wire protocol always uses fully-qualified names ("refs/heads/main"); normalize
         // so CAS updates land on the same files every other code path reads.
         String normalized = normalizeRefName(refName);
@@ -186,6 +220,10 @@ public class RefManager {
      * @return the Ref object, or null if not found
      */
     public Ref getRef(String name) {
+        return lockManager.withReadLock(() -> getRefLocked(name));
+    }
+
+    private Ref getRefLocked(String name) {
         String normalizedName = normalizeRefName(name);
         Path refPath = PathUtils.getRefPath(gitRoot, normalizedName);
 
@@ -234,6 +272,12 @@ public class RefManager {
      * @return true if the reference was deleted, false if it didn't exist
      */
     public boolean deleteRef(String name) {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireReadLock()) {
+            return deleteRefLocked(name);
+        }
+    }
+
+    private boolean deleteRefLocked(String name) {
         if (name.equals("HEAD")) {
             throw new IllegalArgumentException("Cannot delete HEAD reference");
         }
@@ -254,6 +298,10 @@ public class RefManager {
      * @return list of all references
      */
     public List<Ref> listRefs() {
+        return lockManager.withReadLock(this::listRefsLocked);
+    }
+
+    private List<Ref> listRefsLocked() {
         List<Ref> refs = new ArrayList<>();
 
         Ref headRef = getRef("HEAD");

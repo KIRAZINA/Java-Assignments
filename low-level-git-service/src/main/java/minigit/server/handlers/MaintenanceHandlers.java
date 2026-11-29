@@ -79,7 +79,7 @@ public class MaintenanceHandlers {
      */
     public Response handleGc(Request request) {
         try {
-            int deleted = repository.getTransactionManager().garbageCollect();
+            int deleted = repository.garbageCollect();
             return Response.ok("text/plain", "Garbage collection complete. Deleted " + deleted + " objects.");
         } catch (Exception e) {
             return Response.internalServerError("GC failed: " + e.getMessage());

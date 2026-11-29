@@ -8,8 +8,10 @@ import minigit.model.TreeEntry;
 import minigit.util.PathUtils;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * High-level repository operations.
@@ -17,24 +19,43 @@ import java.util.List;
  */
 public class Repository {
 
+    /** Default periodic WAL compaction interval used by the long-running HTTP server. */
+    public static final Duration DEFAULT_CHECKPOINT_INTERVAL = Duration.ofSeconds(60);
+
     private final Path gitRoot;
     private final ObjectStore objectStore;
     private final RefManager refManager;
     private final StorageMetrics metrics;
     /** Write-ahead-log manager providing atomicity across "store objects + move refs". */
     private final TransactionManager transactionManager;
+    /** Fair shared/exclusive barrier coordinating writers with reachability GC. */
+    private final RepositoryLockManager lockManager;
 
     /**
-     * Creates a Repository for the given directory.
+     * Creates a Repository for the given directory using the default fair lock manager.
      *
      * @param gitRoot the root directory of the repository
      */
     public Repository(Path gitRoot) {
-        this.gitRoot = gitRoot;
+        this(gitRoot, new RepositoryLockManager());
+    }
+
+    /**
+     * Creates a Repository with an explicitly configured lock manager. All core components share
+     * the same manager so a transaction's read lock and a GC write lock actually exclude each
+     * other.
+     *
+     * @param gitRoot     the root directory of the repository
+     * @param lockManager shared repository lock manager
+     */
+    public Repository(Path gitRoot, RepositoryLockManager lockManager) {
+        this.gitRoot = Objects.requireNonNull(gitRoot, "gitRoot");
+        this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
         this.metrics = new StorageMetrics();
-        this.objectStore = new ObjectStore(gitRoot, metrics);
-        this.refManager = new RefManager(gitRoot, metrics);
-        this.transactionManager = new TransactionManager(gitRoot, objectStore, refManager);
+        this.objectStore = new ObjectStore(gitRoot, metrics, lockManager);
+        this.refManager = new RefManager(gitRoot, metrics, lockManager);
+        this.transactionManager = new TransactionManager(
+                gitRoot, objectStore, refManager, lockManager);
     }
 
     /**
@@ -51,6 +72,30 @@ public class Repository {
         return transactionManager;
     }
 
+    /** @return the repository-wide fair read/write lock manager. */
+    public RepositoryLockManager getLockManager() {
+        return lockManager;
+    }
+
+    /** Starts periodic WAL checkpointing with the default 60-second interval. */
+    public void startCheckpointing() {
+        transactionManager.startPeriodicCheckpointing(DEFAULT_CHECKPOINT_INTERVAL);
+    }
+
+    /**
+     * Starts periodic WAL checkpointing with an explicit interval.
+     *
+     * @param interval positive delay between compactions
+     */
+    public void startCheckpointing(Duration interval) {
+        transactionManager.startPeriodicCheckpointing(interval);
+    }
+
+    /** Stops periodic checkpointing; safe to call when no scheduler is running. */
+    public void stopCheckpointing() {
+        transactionManager.stopPeriodicCheckpointing();
+    }
+
     /**
      * Initializes a new Git repository.
      * Creates the .mini-git directory structure and initial references,
@@ -58,18 +103,20 @@ public class Repository {
      *
      * @throws RuntimeException if initialization fails
      */
-    public synchronized void initialize() {
-        // Create .mini-git directory
-        Path miniGitDir = gitRoot.resolve(".mini-git");
-        PathUtils.ensureDirectoryExists(miniGitDir);
+    public void initialize() {
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireWriteLock()) {
+            // Create .mini-git directory
+            Path miniGitDir = gitRoot.resolve(".mini-git");
+            PathUtils.ensureDirectoryExists(miniGitDir);
 
-        // Initialize object store and ref manager
-        objectStore.initialize();
-        refManager.initialize();
+            // Initialize object store and ref manager
+            objectStore.initialize();
+            refManager.initialize();
 
-        // Task 1: recovery — finish or undo whatever an earlier process left half-done.
-        transactionManager.initialize();
-        transactionManager.recover();
+            // Task 1: recovery — finish or undo whatever an earlier process left half-done.
+            transactionManager.initialize();
+            transactionManager.recover();
+        }
     }
 
     /**
@@ -79,10 +126,12 @@ public class Repository {
      *
      * @return the created commit's hash
      */
-    public synchronized String createCommit(String treeHash, String parentHash, String author, String message) {
+    public String createCommit(String treeHash, String parentHash, String author, String message) {
         Commit commit = new Commit(treeHash, parentHash, author, message);
         GitObject commitObject = new GitObject(ObjectType.COMMIT, commit.serialize());
 
+        // begin() takes the shared repository lock for the whole transaction. close() in the
+        // finally block aborts and releases it even if object storage or the ref update throws.
         TransactionManager.Transaction tx = transactionManager.begin();
         try {
             // Store the commit object
@@ -95,9 +144,8 @@ public class Repository {
             tx.logUpdateRef("HEAD", oldHead, commitObject.getHash());
 
             tx.commit();
-        } catch (RuntimeException e) {
-            tx.close(); // abort → eligible for rollback on next recover()
-            throw e;
+        } finally {
+            tx.close();
         }
 
         return commit.getHash();
@@ -345,5 +393,14 @@ public class Repository {
      */
     public Path getGitRoot() {
         return gitRoot;
+    }
+
+    /**
+     * Runs reachability garbage collection through the repository's exclusive writer barrier.
+     *
+     * @return number of unreachable objects deleted
+     */
+    public int garbageCollect() {
+        return transactionManager.garbageCollect();
     }
 }
