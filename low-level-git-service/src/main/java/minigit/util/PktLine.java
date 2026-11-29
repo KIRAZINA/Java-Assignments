@@ -103,7 +103,12 @@ public final class PktLine {
                 .replaceAll("\\p{Cntrl}", " ")
                 .replaceAll("\\s+", " ")
                 .trim();
-        // Throwable.toString() often starts with a fully-qualified class name.
+        // Remove the Java class names that Throwable.toString() and stack traces add,
+        // including the ones after "Caused by:"/"Suppressed:".
+        clean = clean.replaceAll(
+                "(?i)(Caused by|Suppressed):\\s*(?:[A-Za-z_$][\\w$]*\\.)*"
+                        + "[A-Za-z_$][\\w$]*(?:Exception|Error):\\s*",
+                "$1: ");
         clean = clean.replaceFirst(
                 "^(?:[A-Za-z_$][\\w$]*\\.)*[A-Za-z_$][\\w$]*(?:Exception|Error):\\s*",
                 "");

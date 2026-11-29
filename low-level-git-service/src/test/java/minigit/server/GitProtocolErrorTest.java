@@ -66,7 +66,7 @@ public class GitProtocolErrorTest {
         byte[] packet = PktLine.error(
                 "java.lang.IllegalStateException: boom\n"
                         + "\tat com.example.Internal.secret(Internal.java:42)\n"
-                        + "Caused by: repository lock timeout");
+                        + "Caused by: java.lang.IllegalStateException: repository lock timeout");
         PktLine.Packet decoded = PktLine.readPacket(new ByteArrayInputStream(packet));
 
         assertNotNull(decoded);
