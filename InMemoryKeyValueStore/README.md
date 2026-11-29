@@ -12,10 +12,10 @@ A thread-safe, generic In-Memory Key-Value Store implementation in Java with JSO
 - **Atomic Operations**: Includes `putIfAbsent`, `computeIfAbsent`, `computeIfPresent` for thread-safe conditional operations.
 - **Multi-Version Values & Vector Clocks**: Retains concurrent versions per key and uses causal clocks to distinguish sequential updates from real conflicts.
 - **Conflict Resolution**: `LAST_WRITE_WINS`, `MAX_MERGE`, and `MANUAL` strategies, plus optimistic locking (`putIfVersion`) and compare-and-swap.
-- **Bounded Memory**: Soft memory limit with LRU eviction and optional weak-reference values.
+- **Bounded Memory**: Soft memory limit with an O(1) access-ordered LRU index and optional weak-reference values.
 - **Optional Support**: `getOptional()` method for safe null-handling.
 - **Clean Architecture**: Follows standard Maven project structure and clean code principles.
-- **Comprehensive Testing**: 92 JUnit tests with Awaitility for async testing.
+- **Comprehensive Testing**: 100 JUnit tests with Awaitility for async testing.
 
 ## TTL (Time-to-Live) Support
 
@@ -52,6 +52,34 @@ int removed = store.removeExpired();
 - **Background Cleaner**: Optional thread that periodically removes expired entries
 - **Persistence Integration**: Expired entries are excluded from `saveToFile()` by default
 - **Atomic Operations**: TTL-aware `putIfAbsent` and `computeIfAbsent`
+
+## Memory Management and O(1) LRU Eviction
+
+`MemoryManager` enforces the store's soft byte budget without scanning the key space.
+Recency is maintained by an access-ordered `LinkedHashMap`, and byte accounting is
+guarded by the same dedicated monitor:
+
+- `registerInsert` records the approximate value size and promotes the key to MRU in **O(1)**.
+- `touch` (called by reads) promotes an existing key to MRU in **O(1)**.
+- `registerDelete` / `unregister` remove accounting and recency state in **O(1)**.
+- `enforceLimit(evictor)` polls only the eldest key, invokes the store's eviction callback,
+  and repeats until usage is under budget. It no longer copies or sorts the key space.
+
+Because the recency index and size map share one lock, ordering pointers and byte totals
+cannot diverge under concurrent inserts, reads, deletes, and evictions. The eviction callback
+is reentrant, so it can safely call `unregister` while the manager is polling the victim.
+
+| Metric | Meaning |
+|--------|---------|
+| `getMaxMemoryBytes()` | Configured soft byte limit |
+| `getEstimatedUsedBytes()` / `getCurrentSizeBytes()` | Approximate bytes currently accounted |
+| `getKeyCount()` | Keys currently tracked by the memory manager |
+| `getMemoryPressure()` | Percentage of the soft limit in use; warnings above 80% |
+
+Values are sized approximately as `keyBytes + valueBytes + ENTRY_OVERHEAD`, where the value
+is serialized to JSON. This is deliberately conservative and honours custom Gson adapters.
+Eviction remains compatible with MVCC entries: the store removes the whole key through
+`removeKeyForEviction`, records an eviction metric, and unregisters its memory accounting.
 
 ## Generics Limitations
 
@@ -330,6 +358,16 @@ store.put("d", 4);
 | `isCleanerRunning()` | Checks if cleaner is active |
 | `shutdown()` | Stops all background threads |
 
+### Memory Metrics
+
+| Method | Description |
+|--------|-------------|
+| `getEstimatedUsedBytes()` / `getCurrentSizeBytes()` | Approximate bytes currently accounted |
+| `getMaxMemoryBytes()` | Configured soft byte limit |
+| `getKeyCount()` | Keys currently tracked by the memory manager |
+| `getMemoryPressure()` | Percentage of the soft limit currently used |
+| `getMetrics()` | Operation counters, including evictions |
+
 ### Persistence Operations
 
 | Method | Description |
@@ -357,6 +395,8 @@ The project includes comprehensive JUnit tests covering:
 - Vector-clock causality: sequential updates merge, concurrent branches conflict
 - Conflict resolution strategies (`LAST_WRITE_WINS`, `MAX_MERGE`, `MANUAL`)
 - TTL, memory limits, weak references, and metrics
+- Memory-manager O(1) LRU order, `touch` promotion, high-volume eviction, and concurrent
+  register/evict consistency
 - Persistence (save/load/merge)
 - Auto-snapshot functionality
 - Edge cases and error handling

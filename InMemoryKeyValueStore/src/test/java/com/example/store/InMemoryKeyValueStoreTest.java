@@ -901,6 +901,20 @@ public class InMemoryKeyValueStoreTest {
     }
 
     @Test
+    void testMemoryMetricsAccessors() {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>(1024L * 1024, false);
+        s.put("a", "v");
+        s.put("b", "v");
+
+        assertEquals(2, s.getKeyCount());
+        assertEquals(s.getEstimatedUsedBytes(), s.getCurrentSizeBytes());
+        assertTrue(s.getCurrentSizeBytes() > 0);
+
+        s.remove("a");
+        assertEquals(1, s.getKeyCount());
+    }
+
+    @Test
     void testWeakReferenceEviction() {
         InMemoryKeyValueStore<String, byte[]> s = new InMemoryKeyValueStore<>(100L * 1024 * 1024, true);
         s.put("big", new byte[10_000_000]);

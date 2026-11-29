@@ -1,11 +1,11 @@
 package com.example.store;
 
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.logging.Logger;
 
 /**
@@ -33,6 +33,11 @@ import java.util.logging.Logger;
  * their TTL expires. This class only tracks the accounting; the weak-ref plumbing lives in
  * {@link InMemoryKeyValueStore.Entry}.</p>
  *
+ * <h2>Recency index</h2>
+ * <p>LRU order is maintained by a {@link LinkedHashMap} in access order, guarded by a
+ * dedicated monitor. Inserts, reads, deletes, and victim polling are O(1); enforcing the
+ * limit no longer copies or sorts the entire key space.</p>
+ *
  * <h2>Memory pressure alerts</h2>
  * <p>{@link #getMemoryPressure()} returns usage as a percentage of the limit; whenever a
  * mutating operation observes pressure &gt; 80% we emit a single WARNING log.</p>
@@ -40,7 +45,7 @@ import java.util.logging.Logger;
  * @param <K> key type
  * @param <V> value type
  * @author Java Assignments Team
- * @version 4.0
+ * @version 4.1
  */
 public class MemoryManager<K, V> {
 
@@ -61,11 +66,20 @@ public class MemoryManager<K, V> {
     /** Approximate bytes currently "owned" by the store (estimate). */
     private volatile long totalBytes;
 
-    /** Per-key approximate size, used both for accounting and for LRU eviction scoring. */
-    private final ConcurrentHashMap<K, Long> entrySize = new ConcurrentHashMap<>();
+    /** Guards the recency index and keeps byte accounting consistent with it. */
+    private final Object recencyLock = new Object();
 
-    /** Per-key last-access epoch millis, used to select LRU victims. */
-    private final ConcurrentHashMap<K, Long> lastAccess = new ConcurrentHashMap<>();
+    /**
+     * Per-key approximate size. Access is serialized by {@link #recencyLock} so a size
+     * update and its recency update are one atomic accounting operation.
+     */
+    private final Map<K, Long> entrySize = new HashMap<>();
+
+    /**
+     * Access-ordered index: iteration starts at the least-recently-used key and ends at
+     * the most-recently-used key. {@code put} on an existing key promotes it to MRU.
+     */
+    private final LinkedHashMap<K, Long> accessOrder = new LinkedHashMap<>(16, 0.75f, true);
 
     /** Gson instance used solely for approximate value sizing (via toJson). */
     private com.google.gson.Gson sizingGson;
@@ -122,12 +136,15 @@ public class MemoryManager<K, V> {
      */
     public void registerInsert(K key, V value, long now) {
         long size = estimateSize(key, value);
-        Long prev = entrySize.put(key, size);
-        if (prev != null) {
-            totalBytes -= prev;
+        synchronized (recencyLock) {
+            Long prev = entrySize.put(key, size);
+            if (prev != null) {
+                totalBytes -= prev;
+            }
+            totalBytes += size;
+            // An existing key is promoted to MRU; a new key starts at MRU.
+            accessOrder.put(key, now);
         }
-        totalBytes += size;
-        lastAccess.put(key, now);
     }
 
     /**
@@ -136,16 +153,24 @@ public class MemoryManager<K, V> {
      * @param key the key
      */
     public void unregister(K key) {
-        Long removed = entrySize.remove(key);
-        if (removed != null) {
-            totalBytes -= removed;
+        synchronized (recencyLock) {
+            removeAccounting(key);
         }
-        lastAccess.remove(key);
     }
 
-    /** Records a read access for LRU bookkeeping. */
+    /** Alias for {@link #unregister(Object)} used by delete-oriented callers. */
+    public void registerDelete(K key) {
+        unregister(key);
+    }
+
+    /** Records a read access for LRU bookkeeping, promoting the key to MRU. */
     public void touch(K key, long now) {
-        lastAccess.put(key, now);
+        synchronized (recencyLock) {
+            // Do not resurrect a key that was concurrently evicted or deleted.
+            if (entrySize.containsKey(key)) {
+                accessOrder.put(key, now);
+            }
+        }
     }
 
     /**
@@ -162,32 +187,48 @@ public class MemoryManager<K, V> {
         return totalBytes;
     }
 
+    /** Alias for {@link #getEstimatedUsedBytes()} using the common metrics vocabulary. */
+    public long getCurrentSizeBytes() {
+        return totalBytes;
+    }
+
+    /** @return number of keys currently tracked by the memory manager */
+    public int getKeyCount() {
+        synchronized (recencyLock) {
+            return entrySize.size();
+        }
+    }
+
     /**
      * If the store is over budget, evicts entries in LRU order until under budget (or until
      * nothing removable remains). Evicted entries are passed to {@code onEvict} so the caller
      * can remove them from the backing map; this keeps the MemoryManager free of any reference
-     * to the store's {@link ConcurrentHashMap}.
+     * to the store's map.
      *
      * @param onEvict callback invoked with each key to evict; returns true if the key was
      *                still present and got removed, false if it was already gone
      * @return number of entries evicted
      */
-    public int enforceLimit(java.util.function.Function<K, Boolean> onEvict) {
+    public int enforceLimit(Function<K, Boolean> onEvict) {
         if (totalBytes <= maxMemoryBytes) {
             return 0;
         }
 
         int evicted = 0;
-        // Snapshot keys in LRU order (oldest access first).
-        List<Map.Entry<K, Long>> ordered = new ArrayList<>(lastAccess.entrySet());
-        ordered.sort(Comparator.comparingLong(Map.Entry::getValue));
-
-        for (Map.Entry<K, Long> e : ordered) {
-            if (totalBytes <= maxMemoryBytes) {
-                break;
-            }
-            if (onEvict.apply(e.getKey())) {
-                evicted++;
+        synchronized (recencyLock) {
+            while (totalBytes > maxMemoryBytes) {
+                K victim = eldestKey();
+                if (victim == null) {
+                    break;
+                }
+                // The callback normally calls unregister(); the reentrant monitor makes
+                // that safe, and removeAccounting() is a no-op if it already did.
+                if (onEvict.apply(victim)) {
+                    evicted++;
+                }
+                if (entrySize.containsKey(victim)) {
+                    removeAccounting(victim);
+                }
             }
         }
 
@@ -207,13 +248,30 @@ public class MemoryManager<K, V> {
 
     /** Clears all accounting (used when the owning store is cleared). */
     public void reset() {
-        totalBytes = 0;
-        entrySize.clear();
-        lastAccess.clear();
+        synchronized (recencyLock) {
+            totalBytes = 0;
+            entrySize.clear();
+            accessOrder.clear();
+        }
     }
 
     /** Updates the Gson used for approximate value sizing (e.g. after a custom adapter is registered). */
     public void setSizingGson(com.google.gson.Gson gson) {
         this.sizingGson = gson;
+    }
+
+    /** @return the least-recently-used key, or {@code null} when nothing is tracked */
+    private K eldestKey() {
+        Iterator<K> iterator = accessOrder.keySet().iterator();
+        return iterator.hasNext() ? iterator.next() : null;
+    }
+
+    /** Removes size and recency state for {@code key}; caller must hold {@link #recencyLock}. */
+    private void removeAccounting(K key) {
+        Long removed = entrySize.remove(key);
+        if (removed != null) {
+            totalBytes -= removed;
+        }
+        accessOrder.remove(key);
     }
 }

@@ -850,6 +850,16 @@ public class InMemoryKeyValueStore<K, V> {
         return memoryManager.getEstimatedUsedBytes();
     }
 
+    /** Alias for {@link #getEstimatedUsedBytes()} using the common metrics vocabulary. */
+    public long getCurrentSizeBytes() {
+        return memoryManager.getCurrentSizeBytes();
+    }
+
+    /** @return number of keys currently tracked by the memory manager */
+    public int getKeyCount() {
+        return memoryManager.getKeyCount();
+    }
+
     public long getMaxMemoryBytes() {
         return maxMemoryBytes;
     }
