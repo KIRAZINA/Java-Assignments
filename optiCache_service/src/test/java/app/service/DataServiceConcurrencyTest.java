@@ -143,6 +143,68 @@ class DataServiceConcurrencyTest {
                         + " hit=" + count.apply("hit"));
     }
 
+    /**
+     * The service-owned executor must cap concurrent external calls at the configured permit
+     * count, even when unrelated keys would otherwise be fetched in parallel.
+     */
+    @Test
+    void shouldBoundConcurrentUpstreamCallsToConfiguredConcurrency() throws Exception {
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        ExternalApiClient client = query -> {
+            int running = active.incrementAndGet();
+            maxActive.accumulateAndGet(running, Math::max);
+            try {
+                if (firstStarted.getCount() > 0) {
+                    firstStarted.countDown();
+                    try {
+                        releaseFirst.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("bounded upstream call interrupted", e);
+                    }
+                }
+                return "value:" + query;
+            } finally {
+                active.decrementAndGet();
+            }
+        };
+
+        Cache<String, String> cache = new LRUCache<>(10, 300);
+        DataService service = new DataService(cache, client,
+                new CircuitBreaker(3, 5_000), CacheMetrics.noop(), 5_000, 1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch gate = new CountDownLatch(1);
+        try {
+            Future<DataResponse> alpha = executor.submit(() -> {
+                gate.await();
+                return service.fetchData("alpha");
+            });
+            Future<DataResponse> beta = executor.submit(() -> {
+                gate.await();
+                return service.fetchData("beta");
+            });
+            gate.countDown();
+
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS), "first upstream call did not start");
+            Thread.sleep(100);
+            assertEquals(1, maxActive.get(),
+                    "more than one upstream call ran with a one-permit executor");
+
+            releaseFirst.countDown();
+            assertEquals("value:alpha", alpha.get(5, TimeUnit.SECONDS).getData());
+            assertEquals("value:beta", beta.get(5, TimeUnit.SECONDS).getData());
+            assertEquals(1, maxActive.get(), "the semaphore must remain the concurrency ceiling");
+            assertEquals(0, active.get(), "upstream worker count must return to zero");
+        } finally {
+            releaseFirst.countDown();
+            executor.shutdownNow();
+            service.shutdownExecutors();
+        }
+    }
+
     private Callable<DataResponse> tagged(CountDownLatch gate, DataService service, String q) {
         return () -> {
             gate.await();

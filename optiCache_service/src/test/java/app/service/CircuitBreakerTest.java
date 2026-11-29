@@ -124,23 +124,29 @@ class CircuitBreakerTest {
         // Expire the entry (logical expiry only — the value stays for SWR).
         Thread.sleep(1100);
 
-        // Four requests against a failing upstream.
-        DataResponse r1 = service.fetchData("product");
-        assertEquals(CacheStatus.STALE, r1.getCacheStatus(), () -> "r1 status " + r1);
-        DataResponse r2 = service.fetchData("product");
-        assertEquals(CacheStatus.STALE, r2.getCacheStatus());
-        DataResponse r3 = service.fetchData("product");
-        assertEquals(CacheStatus.STALE, r3.getCacheStatus());
-        DataResponse r4 = service.fetchData("product");
+        // SWR single-flight means a request arriving while the one refresh is still running does
+        // not add another failure. Keep issuing stale reads and let each completed refresh make
+        // room for the next foreground attempt until the breaker observes its threshold.
+        for (int attempt = 0;
+             attempt < 20 && breaker.getState() != CircuitBreaker.State.OPEN;
+             attempt++) {
+            DataResponse stale = service.fetchData("product");
+            int currentAttempt = attempt;
+            assertEquals(CacheStatus.STALE, stale.getCacheStatus(),
+                    () -> "attempt " + currentAttempt + " returned " + stale);
+            assertTrue(stale.isCached());
+            assertEquals("fresh-value:product", stale.getData(),
+                    "stale data must carry the last-known-good value");
+            Thread.sleep(25);
+        }
 
-        // By now at least three upstream attempts failed → circuit OPEN, request 4 was
-        // answered entirely from stale data without being allowed near the network.
+        // The breaker must OPEN while every response remains a stale 200.
         assertEquals(CircuitBreaker.State.OPEN, breaker.getState(),
-                "4th request must observe/trip the OPEN state");
-        assertEquals(CacheStatus.STALE, r4.getCacheStatus());
-        assertTrue(r4.isCached());
-        assertEquals("fresh-value:product", r4.getData(),
-                "stale data must carry the last-known-good value");
+                "breaker did not open while serving stale data");
+        DataResponse open = service.fetchData("product");
+        assertEquals(CacheStatus.STALE, open.getCacheStatus(),
+                "OPEN breaker with stale data must still serve a 200");
+        assertEquals("fresh-value:product", open.getData());
     }
 
     /**

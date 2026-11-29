@@ -4,6 +4,7 @@ cache:
   useAccessTtl: false      # when true, entries also expire after accessTtlSeconds idle (DUAL policy)
   accessTtlSeconds: 60
   coalesceTimeoutMs: 2000  # CompletableFuture timeout protecting waiters from hung upstreams
+  upstreamMaxConcurrency: 16 # max concurrent external API and background-refresh calls
 
 resilience:
   failureThreshold: 3      # consecutive upstream failures before the breaker OPENs

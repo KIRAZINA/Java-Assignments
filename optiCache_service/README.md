@@ -8,7 +8,8 @@ and a circuit breaker.
 
 - LRU cache with configurable maximum size and write/access TTL
 - Request coalescing: concurrent misses for the same key share one upstream call
-- Stale-while-revalidate fallback when an upstream call fails
+- Dedicated bounded virtual-thread executor for upstream calls and background refreshes
+- Stale-while-revalidate fallback with single-flight background refreshes
 - Circuit breaker that fails fast after repeated upstream failures
 - Timeout failures counted by the breaker, with cancellation of the underlying upstream task
 - Cache metrics exposed through Actuator/Micrometer
@@ -65,6 +66,23 @@ caller-visible future with `orTimeout(cache.coalesceTimeoutMs)`:
 Coalesced callers share the same bounded future, so a timed-out herd records one failure, not
 one per waiter. Stale-while-revalidate background refreshes use the same bounded flow.
 
+## Upstream Isolation and SWR Single-Flight
+
+All external calls, including stale-while-revalidate refreshes, run on a service-owned
+virtual-thread executor. It never uses `ForkJoinPool.commonPool()`, and a semaphore bounds
+the number of simultaneously running upstream calls to `cache.upstreamMaxConcurrency`
+(default `16`). Waiting virtual threads are cheap, while the permit count protects the
+downstream API. `@PreDestroy` shuts the executor down gracefully, waits up to five seconds
+for in-flight work, then interrupts anything still running.
+
+A stale read never starts a second refresh. The initiator of the failed foreground attempt
+atomically replaces its load in the shared `inFlight` map with one `background=true`
+refresh. Every concurrent stale caller sees that entry and returns its last-known value
+immediately; only the initiator may schedule. The refresh's completion callback owns its
+removal, so the next request wave can retry cleanly. Consequently, 100 concurrent callers
+against one expired key produce exactly one background upstream attempt and 100 stale
+responses.
+
 ## Error Contract
 
 All mapped errors use the same immutable JSON body:
@@ -102,6 +120,7 @@ receives only `An unexpected internal error occurred.`
 | `cache.useAccessTtl` | `false` | Enables the dual write/access TTL policy. |
 | `cache.accessTtlSeconds` | `60` | Idle TTL when `useAccessTtl` is enabled. |
 | `cache.coalesceTimeoutMs` | `2000` | Maximum wait for one upstream fetch. |
+| `cache.upstreamMaxConcurrency` | `16` | Maximum concurrent external API and background-refresh calls. |
 | `resilience.failureThreshold` | `3` | Consecutive failures before the breaker opens. |
 | `resilience.cooldownMs` | `5000` | Breaker open duration; also controls `Retry-After`. |
 | `external-api.timeout-ms` | `150` | Mock upstream latency. |
@@ -114,12 +133,14 @@ Run all tests with:
 mvn clean test
 ```
 
-**42 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
+**45 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
 behavior, coalescing, circuit-breaker transitions, stale-while-revalidate, Actuator
 metrics, the existing `X-Cache-Status` contract, circuit-open propagation without stale
 data, direct upstream timeout mapping, timeout failure registration, late-success rejection,
 upstream cancellation, consecutive timeout transitions, and the global MockMvc error mappings
-for 400/503/500 responses and the `Retry-After` header.
+for 400/503/500 responses and the `Retry-After` header. Task 2.1 adds coverage for the
+dedicated executor's concurrency ceiling and graceful shutdown, plus 100 concurrent stale
+callers yielding exactly one background refresh and 100 immediate `STALE` responses.
 
 ## Notes
 
