@@ -10,6 +10,7 @@ and a circuit breaker.
 - Request coalescing: concurrent misses for the same key share one upstream call
 - Dedicated bounded virtual-thread executor for upstream calls and background refreshes
 - Stale-while-revalidate fallback with single-flight background refreshes
+- Bounded stale retention: data is served stale only through `ttlSeconds + maxStaleTtlSeconds`
 - Circuit breaker that fails fast after repeated upstream failures
 - Timeout failures counted by the breaker, with cancellation of the underlying upstream task
 - Cache metrics exposed through Actuator/Micrometer
@@ -83,6 +84,27 @@ removal, so the next request wave can retry cleanly. Consequently, 100 concurren
 against one expired key produce exactly one background upstream attempt and 100 stale
 responses.
 
+Stale data is not retained forever. `cache.maxStaleTtlSeconds` (default `60`) bounds the
+SWR grace window: an entry may be served stale only while its age since creation is at most
+`ttlSeconds + maxStaleTtlSeconds`. Once that deadline is exceeded, `getStale()` removes the
+entry and returns `null`; the service then surfaces `UpstreamUnavailableException` (HTTP
+`503`) instead of an unboundedly old value. The window is measured from creation, so reads
+cannot extend it.
+
+## Observability
+
+In addition to the request and breaker meters, Actuator exposes the following. All are
+registered through `CacheMetrics`, so production code and tests share the same path.
+
+| Meter | Type / tags | Meaning |
+|---|---|---|
+| `cache.requests.total` | counter, `result=hit, miss, coalesced, stale, stale_deduplicated` | `coalesced` is a foreground caller sharing an in-flight fetch; `stale_deduplicated` is a caller piggybacking on an existing background SWR refresh. |
+| `cache.external.api.latency` | timer, p50/p95/p99 + histogram | Upstream latency distribution. |
+| `cache.inflight.size` | gauge | Current `inFlight` single-flight map size. |
+| `cache.upstream.timeouts.total` | counter | Upstream attempts that hit `cache.coalesceTimeoutMs`. |
+| `cache.upstream.cancellations.total` | counter, `result=cancelled, not_cancelled` | Whether interrupting a timed-out upstream actually succeeded. |
+| `circuit.breaker.state` | gauge | `0=CLOSED`, `1=OPEN`, `2=HALF_OPEN`. |
+
 ## Error Contract
 
 All mapped errors use the same immutable JSON body:
@@ -104,7 +126,7 @@ contain stack traces, exception class names, or internal host details.
 | Status | When | Extra header |
 |---|---|---|
 | `400 Bad Request` | Missing or blank `query`/`key`, failed parameter validation, or another client request error. | — |
-| `503 Service Unavailable` | `UpstreamUnavailableException`: upstream failed and no stale value exists. | — |
+| `503 Service Unavailable` | `UpstreamUnavailableException`: upstream failed and no stale value exists, or the existing value is past `ttlSeconds + maxStaleTtlSeconds`. | — |
 | `503 Service Unavailable` | `CircuitOpenException`: the breaker rejected the call before the network request. | `Retry-After` in whole seconds, rounded up from `resilience.cooldownMs` (default `5`). |
 | `500 Internal Server Error` | An unexpected exception escaped the controller/service path. | — |
 
@@ -119,6 +141,7 @@ receives only `An unexpected internal error occurred.`
 | `cache.ttlSeconds` | `300` | Write TTL / hard age ceiling. |
 | `cache.useAccessTtl` | `false` | Enables the dual write/access TTL policy. |
 | `cache.accessTtlSeconds` | `60` | Idle TTL when `useAccessTtl` is enabled. |
+| `cache.maxStaleTtlSeconds` | `60` | Additional stale-serving window after the write TTL; `0` disables stale serving. |
 | `cache.coalesceTimeoutMs` | `2000` | Maximum wait for one upstream fetch. |
 | `cache.upstreamMaxConcurrency` | `16` | Maximum concurrent external API and background-refresh calls. |
 | `resilience.failureThreshold` | `3` | Consecutive failures before the breaker opens. |
@@ -133,7 +156,7 @@ Run all tests with:
 mvn clean test
 ```
 
-**45 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
+**54 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
 behavior, coalescing, circuit-breaker transitions, stale-while-revalidate, Actuator
 metrics, the existing `X-Cache-Status` contract, circuit-open propagation without stale
 data, direct upstream timeout mapping, timeout failure registration, late-success rejection,
@@ -141,11 +164,14 @@ upstream cancellation, consecutive timeout transitions, and the global MockMvc e
 for 400/503/500 responses and the `Retry-After` header. Task 2.1 adds coverage for the
 dedicated executor's concurrency ceiling and graceful shutdown, plus 100 concurrent stale
 callers yielding exactly one background refresh and 100 immediate `STALE` responses.
+Task 3.1 adds stale-age boundary tests (inside the window and after it is exceeded), the
+resulting 503 path, distinct foreground-coalesced vs background-SWR-deduplicated counters,
+timeout/cancellation counters, the in-flight gauge, and latency percentile publication.
 
 ## Notes
 
 - The cache is thread-safe and supports concurrent access.
 - `DataService` normalizes query keys by trimming whitespace and converting text to lowercase.
-- Invalid configuration values for cache size or TTL throw `IllegalArgumentException`.
+- Invalid configuration values for cache size or TTL (including a negative `maxStaleTtlSeconds`) throw `IllegalArgumentException`.
 - The service is a single-node in-memory implementation; cache contents are not shared
   across application instances.

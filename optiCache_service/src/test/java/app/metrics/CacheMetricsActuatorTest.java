@@ -41,6 +41,13 @@ class CacheMetricsActuatorTest {
         assertEquals(HttpStatus.OK, timer.getStatusCode());
         assertTrue(timer.getBody().contains(CacheMetrics.EXTERNAL_LATENCY_TIMER));
 
+        // ...the in-flight gauge must report the now-empty single-flight map...
+        ResponseEntity<String> inflight =
+                rest.getForEntity("/actuator/metrics/" + CacheMetrics.INFLIGHT_GAUGE, String.class);
+        assertEquals(HttpStatus.OK, inflight.getStatusCode());
+        assertTrue(inflight.getBody().contains("0.0"),
+                () -> "in-flight gauge body: " + inflight.getBody());
+
         // ...and the breaker gauge must be registered (CLOSED = 0.0 on a healthy context).
         ResponseEntity<String> gauge =
                 rest.getForEntity("/actuator/metrics/" + CacheMetrics.BREAKER_STATE_GAUGE, String.class);

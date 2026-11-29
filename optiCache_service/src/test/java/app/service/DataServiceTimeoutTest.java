@@ -5,6 +5,7 @@ import app.cache.LRUCache;
 import app.client.ExternalApiClient;
 import app.metrics.CacheMetrics;
 import app.resilience.CircuitBreaker;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
@@ -42,7 +43,8 @@ class DataServiceTimeoutTest {
         };
 
         CircuitBreaker breaker = new CircuitBreaker(3, 60_000);
-        DataService service = newService(client, breaker, 100);
+        CacheMetrics metrics = new CacheMetrics(new SimpleMeterRegistry());
+        DataService service = newService(client, breaker, 100, metrics);
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         Thread caller = new Thread(() -> {
             try {
@@ -64,6 +66,12 @@ class DataServiceTimeoutTest {
         assertEquals(1, breaker.getConsecutiveFailures(),
                 "timeout must be registered exactly once as a breaker failure");
         assertEquals(CircuitBreaker.State.CLOSED, breaker.getState());
+        assertEquals(1.0, metrics.upstreamTimeoutCount(), 0.001,
+                "timed-out execution must be counted exactly once");
+        assertEquals(1.0, metrics.upstreamCancellationCount("cancelled"), 0.001,
+                "successful interruption must be distinguishable from a failed cancel");
+        assertEquals(0.0, metrics.inFlightSize(), 0.001,
+                "timed-out load must be removed from the in-flight gauge");
     }
 
     @Test
@@ -160,7 +168,12 @@ class DataServiceTimeoutTest {
 
     private static DataService newService(ExternalApiClient client, CircuitBreaker breaker,
                                           long timeoutMillis) {
+        return newService(client, breaker, timeoutMillis, CacheMetrics.noop());
+    }
+
+    private static DataService newService(ExternalApiClient client, CircuitBreaker breaker,
+                                          long timeoutMillis, CacheMetrics metrics) {
         Cache<String, String> cache = new LRUCache<>(10, 300);
-        return new DataService(cache, client, breaker, CacheMetrics.noop(), timeoutMillis);
+        return new DataService(cache, client, breaker, metrics, timeoutMillis);
     }
 }

@@ -141,6 +141,7 @@ public class DataService {
         this.upstreamExecutor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("upstream-", 0).factory());
         metrics.registerCircuitBreakerGauge(circuitBreaker);
+        metrics.registerInFlightGauge(inFlight);
     }
 
     public DataResponse fetchData(String query) {
@@ -181,7 +182,7 @@ public class DataService {
             String staleValue = queryCache.getStale(key);
             if (staleValue != null) {
                 LOGGER.debug("Serving STALE data for key '{}' while background refresh runs", key);
-                return staleResponse(query, staleValue);
+                return staleResponse(query, staleValue, CacheMetrics.SWR_DEDUPLICATED_RESULT);
             }
             // No stale value to serve (e.g. the entry was invalidated): join the refresh.
         }
@@ -286,7 +287,9 @@ public class DataService {
         }
 
         if (rootCause(failure) instanceof TimeoutException) {
+            metrics.recordUpstreamTimeout();
             boolean cancelled = upstreamTask.cancel(true);
+            metrics.recordUpstreamCancellation(cancelled);
             LOGGER.warn("Upstream timed out for key '{}' after {} ms; cancelled in-flight task: {}",
                     key, coalesceTimeoutMs, cancelled);
         }
@@ -333,11 +336,11 @@ public class DataService {
         if (initiator) {
             scheduleBackgroundRefresh(key, failedLoad);
         }
-        return staleResponse(originalQuery, stale);
+        return staleResponse(originalQuery, stale, "stale");
     }
 
-    private DataResponse staleResponse(String originalQuery, String stale) {
-        metrics.incrementRequest("stale");
+    private DataResponse staleResponse(String originalQuery, String stale, String resultTag) {
+        metrics.incrementRequest(resultTag);
         return new DataResponse(originalQuery, stale, true, currentEpochSeconds(),
                 CacheStatus.STALE);
     }

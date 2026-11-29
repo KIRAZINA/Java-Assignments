@@ -27,12 +27,17 @@ public class CacheConfiguration {
      */
     @Bean
     public Cache<String, String> queryCache() {
+        long maxStaleTtlSeconds = cacheProperties.getMaxStaleTtlSeconds();
         if (cacheProperties.isUseAccessTtl()) {
             return new LRUCache<>(cacheProperties.getMaxSize(),
                     cacheProperties.getTtlSeconds(),
-                    cacheProperties.getAccessTtlSeconds());
+                    cacheProperties.getAccessTtlSeconds(),
+                    maxStaleTtlSeconds);
         }
-        return new LRUCache<>(cacheProperties.getMaxSize(), cacheProperties.getTtlSeconds());
+        return new LRUCache<>(cacheProperties.getMaxSize(),
+                cacheProperties.getTtlSeconds(),
+                LRUCache.ExpirationPolicy.WRITE,
+                maxStaleTtlSeconds);
     }
 
     @Bean

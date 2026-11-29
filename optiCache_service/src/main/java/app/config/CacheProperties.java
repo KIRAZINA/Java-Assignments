@@ -14,6 +14,12 @@ public class CacheProperties {
      */
     private boolean useAccessTtl = false;
     private long accessTtlSeconds = 60;
+    /**
+     * Additional age, after the write TTL, during which stale data may be served by
+     * stale-while-revalidate. Once {@code ttlSeconds + maxStaleTtlSeconds} is exceeded the entry
+     * is evicted and cannot be served. Zero disables stale serving entirely.
+     */
+    private long maxStaleTtlSeconds = 60;
     /** Per-request timeout applied to coalesced external fetches. */
     private long coalesceTimeoutMs = 2000;
 
@@ -47,6 +53,24 @@ public class CacheProperties {
 
     public void setAccessTtlSeconds(long accessTtlSeconds) {
         this.accessTtlSeconds = accessTtlSeconds;
+    }
+
+    public long getMaxStaleTtlSeconds() {
+        return maxStaleTtlSeconds;
+    }
+
+    public void setMaxStaleTtlSeconds(long maxStaleTtlSeconds) {
+        this.maxStaleTtlSeconds = maxStaleTtlSeconds;
+    }
+
+    /** Alias accepting the concise {@code cache.maxStaleTTL} spelling. */
+    public long getMaxStaleTTL() {
+        return maxStaleTtlSeconds;
+    }
+
+    /** Alias accepting the concise {@code cache.maxStaleTTL} spelling. */
+    public void setMaxStaleTTL(long maxStaleTtl) {
+        this.maxStaleTtlSeconds = maxStaleTtl;
     }
 
     public long getCoalesceTimeoutMs() {

@@ -3,6 +3,7 @@ cache:
   ttlSeconds: 300          # write TTL — hard freshness ceiling
   useAccessTtl: false      # when true, entries also expire after accessTtlSeconds idle (DUAL policy)
   accessTtlSeconds: 60
+  maxStaleTtlSeconds: 60   # stale may be served only until ttlSeconds + this window
   coalesceTimeoutMs: 2000  # CompletableFuture timeout protecting waiters from hung upstreams
   upstreamMaxConcurrency: 16 # max concurrent external API and background-refresh calls
 

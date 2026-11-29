@@ -7,6 +7,7 @@ import app.metrics.CacheMetrics;
 import app.model.CacheStatus;
 import app.model.DataResponse;
 import app.resilience.CircuitBreaker;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -25,6 +26,8 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -110,6 +113,90 @@ class DataServiceSWRTest {
 
         await().atMost(Duration.ofSeconds(5)).until(() ->
                 "refreshed-value:product".equals(cache.get("product")));
+    }
+
+    @Test
+    void backgroundSwrReuseIsTaggedSeparatelyFromForegroundCoalescing() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch refreshStarted = new CountDownLatch(1);
+        CountDownLatch releaseRefresh = new CountDownLatch(1);
+
+        ExternalApiClient client = query -> {
+            int call = calls.incrementAndGet();
+            if (call == 1) {
+                return "fresh-value:" + query;
+            }
+            if (call == 2) {
+                throw new IllegalStateException("foreground attempt fails to trigger SWR");
+            }
+            refreshStarted.countDown();
+            try {
+                releaseRefresh.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("background refresh was interrupted", e);
+            }
+            return "refreshed-value:" + query;
+        };
+
+        LRUCache<String, String> cache = new LRUCache<>(10, 1);
+        CacheMetrics metrics = new CacheMetrics(new SimpleMeterRegistry());
+        DataService service = new DataService(cache, client,
+                new CircuitBreaker(10, 60_000), metrics, 10_000);
+        try {
+            service.fetchData("product");
+            Thread.sleep(1_100);
+
+            DataResponse trigger = service.fetchData("product");
+            assertEquals(CacheStatus.STALE, trigger.getCacheStatus());
+            assertTrue(refreshStarted.await(5, TimeUnit.SECONDS),
+                    "background refresh did not start");
+            assertEquals(1.0, metrics.inFlightSize(), 0.001,
+                    "gauge must reflect the live background refresh");
+
+            // This caller arrives after the background load is installed: it is an SWR
+            // dedupe, not a foreground waiter sharing an in-flight fetch.
+            DataResponse deduped = service.fetchData("product");
+            assertEquals(CacheStatus.STALE, deduped.getCacheStatus());
+            assertEquals("fresh-value:product", deduped.getData());
+            assertEquals(0.0, metrics.requestCount("coalesced"), 0.001);
+            assertEquals(1.0, metrics.requestCount("stale"), 0.001);
+            assertEquals(1.0, metrics.requestCount(CacheMetrics.SWR_DEDUPLICATED_RESULT), 0.001);
+        } finally {
+            releaseRefresh.countDown();
+            service.shutdownExecutors();
+        }
+        await().atMost(Duration.ofSeconds(5)).until(() ->
+                "refreshed-value:product".equals(cache.get("product")));
+    }
+
+    @Test
+    void staleValueOlderThanMaxStaleTtlIsNotServed() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        ExternalApiClient client = query -> {
+            if (calls.incrementAndGet() == 1) {
+                return "fresh-value:" + query;
+            }
+            throw new IllegalStateException("upstream still down");
+        };
+
+        LRUCache<String, String> cache = new LRUCache<>(10, 1,
+                LRUCache.ExpirationPolicy.WRITE, 1);
+        DataService service = new DataService(cache, client,
+                new CircuitBreaker(10, 60_000), CacheMetrics.noop(), 1_000);
+        try {
+            service.fetchData("long-outage");
+            Thread.sleep(2_200); // older than ttl(1s) + maxStaleTtl(1s)
+
+            assertThrows(DataService.UpstreamUnavailableException.class,
+                    () -> service.fetchData("long-outage"),
+                    "data beyond the stale-retention window must surface as 503-worthy failure");
+            assertNull(cache.getStale("long-outage"),
+                    "the over-age corpse must be evicted, not resurrected");
+            assertEquals(1, cache.getStats().getEvictions());
+        } finally {
+            service.shutdownExecutors();
+        }
     }
 
     @Test

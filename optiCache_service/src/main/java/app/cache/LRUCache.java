@@ -27,15 +27,28 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Expired entries are <em>logically</em> dead ({@link #get(Object)} counts a miss and returns
  * null) but are deliberately NOT removed from the store on read. {@link #getStale(Object)} can
  * therefore resurrect the last-known value when the upstream API is failing — the cornerstone
- * of graceful degradation. Physical removal happens only through explicit invalidation or LRU
- * size eviction, so stale memory is bounded.</p>
+ * of graceful degradation.</p>
+ *
+ * <h2>Bounded stale retention (Task 3.1)</h2>
+ * <p>Graceful degradation must not become unbounded data staleness. An entry may be served stale
+ * only while its age since creation is at most {@code ttl + maxStaleTtl}. Once that deadline is
+ * exceeded, {@link #getStale(Object)} treats the value as permanently dead, removes it
+ * physically, and returns null. The maximum data age is therefore bounded even during a long
+ * upstream outage, regardless of cache capacity pressure.</p>
  */
 public class LRUCache<K, V> implements Cache<K, V> {
+    /** Default stale retention window when callers use the legacy constructors. */
+    public static final long DEFAULT_MAX_STALE_TTL_SECONDS = 60;
+
     private final int maxSize;
     /** Write TTL in nanos (also the hard-limit TTL in DUAL mode). */
     private final long ttlNanos;
     /** Access (idle) TTL in nanos — only consulted in DUAL mode. */
     private final long accessTtlNanos;
+    /** Maximum additional age after write TTL during which a value may still be served stale. */
+    private final long maxStaleTtlNanos;
+    /** Absolute age cutoff ({@code ttl + maxStaleTtl}) in nanos. */
+    private final long staleCutoffNanos;
     private final ExpirationPolicy expirationPolicy;
     private final Map<K, CacheEntry<V>> store;
     private final Object storeLock = new Object();
@@ -59,7 +72,25 @@ public class LRUCache<K, V> implements Cache<K, V> {
     }
 
     public LRUCache(int maxSize, long ttlSeconds, ExpirationPolicy expirationPolicy) {
-        this(maxSize, ttlSeconds, expirationPolicy, ttlSeconds);
+        this(maxSize, ttlSeconds, expirationPolicy, ttlSeconds,
+                DEFAULT_MAX_STALE_TTL_SECONDS);
+    }
+
+    /**
+     * Explicit stale-retention constructor for a WRITE/ACCESS policy.
+     *
+     * @param maxStaleTtlSeconds additional seconds after TTL during which stale data is allowed;
+     *                           0 means stale data is never served
+     */
+    public LRUCache(int maxSize, long ttlSeconds, ExpirationPolicy expirationPolicy,
+                    long maxStaleTtlSeconds) {
+        this(maxSize, ttlSeconds, expirationPolicy, ttlSeconds, maxStaleTtlSeconds);
+    }
+
+    /** Same as {@link #LRUCache(int, long, ExpirationPolicy, long)}, with the policy last. */
+    public LRUCache(int maxSize, long ttlSeconds, long maxStaleTtlSeconds,
+                    ExpirationPolicy expirationPolicy) {
+        this(maxSize, ttlSeconds, expirationPolicy, ttlSeconds, maxStaleTtlSeconds);
     }
 
     /**
@@ -67,11 +98,24 @@ public class LRUCache<K, V> implements Cache<K, V> {
      * (hard limit) OR idle longer than {@code accessTtlSeconds}.
      */
     public LRUCache(int maxSize, long writeTtlSeconds, long accessTtlSeconds) {
-        this(maxSize, writeTtlSeconds, ExpirationPolicy.DUAL, accessTtlSeconds);
+        this(maxSize, writeTtlSeconds, ExpirationPolicy.DUAL, accessTtlSeconds,
+                DEFAULT_MAX_STALE_TTL_SECONDS);
+    }
+
+    /**
+     * Dual-TTL constructor with an explicit bounded stale-retention window.
+     *
+     * @param maxStaleTtlSeconds additional seconds after the write TTL during which stale data
+     *                           may be served
+     */
+    public LRUCache(int maxSize, long writeTtlSeconds, long accessTtlSeconds,
+                    long maxStaleTtlSeconds) {
+        this(maxSize, writeTtlSeconds, ExpirationPolicy.DUAL, accessTtlSeconds,
+                maxStaleTtlSeconds);
     }
 
     private LRUCache(int maxSize, long ttlSeconds, ExpirationPolicy expirationPolicy,
-                     long accessTtlSeconds) {
+                     long accessTtlSeconds, long maxStaleTtlSeconds) {
         if (maxSize <= 0) {
             throw new IllegalArgumentException("maxSize must be positive");
         }
@@ -81,9 +125,16 @@ public class LRUCache<K, V> implements Cache<K, V> {
         if (accessTtlSeconds <= 0) {
             throw new IllegalArgumentException("accessTtlSeconds must be positive");
         }
+        if (maxStaleTtlSeconds < 0) {
+            throw new IllegalArgumentException("maxStaleTtlSeconds must not be negative");
+        }
         this.maxSize = maxSize;
         this.ttlNanos = ttlSeconds * 1_000_000_000L;
         this.accessTtlNanos = accessTtlSeconds * 1_000_000_000L;
+        this.maxStaleTtlNanos = maxStaleTtlSeconds * 1_000_000_000L;
+        this.staleCutoffNanos = ttlNanos > Long.MAX_VALUE - maxStaleTtlNanos
+                ? Long.MAX_VALUE
+                : ttlNanos + maxStaleTtlNanos;
         this.expirationPolicy = expirationPolicy;
         // LinkedHashMap with access-order (true = LRU ordering)
         this.store = new LinkedHashMap<K, CacheEntry<V>>(16, 0.75f, true) {
@@ -124,13 +175,22 @@ public class LRUCache<K, V> implements Cache<K, V> {
         if (key == null) {
             return null;
         }
+        long now = System.nanoTime();
         synchronized (storeLock) {
             CacheEntry<V> entry = store.get(key);
             if (entry == null) {
                 return null;
             }
-            // Deliberately NO expiry check and NO stats — this is the SWR rescue path.
-            entry.access(System.nanoTime());
+            long age = now - entry.getCreatedAtNanos();
+            if (age > staleCutoffNanos) {
+                // The SWR grace window is over. Remove the corpse so memory is reclaimed and
+                // the next caller cannot accidentally resurrect arbitrarily old data.
+                store.remove(key);
+                evictions.incrementAndGet();
+                return null;
+            }
+            // Deliberately NO freshness stats — this is the SWR rescue path, but it is bounded.
+            entry.access(now);
             return entry.getValue();
         }
     }

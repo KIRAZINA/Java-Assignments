@@ -207,6 +207,38 @@ class LRUCacheTest {
     }
 
     @Test
+    void staleEntryRemainsAvailableWithinMaxStaleTtl() throws InterruptedException {
+        LRUCache<String, String> cache = new LRUCache<>(10, 1,
+                LRUCache.ExpirationPolicy.WRITE, 5);
+        cache.put("swr-window", "fresh-enough-stale");
+        Thread.sleep(1_200);
+
+        assertNull(cache.get("swr-window"));
+        assertEquals("fresh-enough-stale", cache.getStale("swr-window"),
+                "stale data inside ttl + maxStaleTtl must remain available");
+    }
+
+    @Test
+    void staleEntryIsEvictedAfterMaxStaleTtl() throws InterruptedException {
+        LRUCache<String, String> cache = new LRUCache<>(10, 1,
+                LRUCache.ExpirationPolicy.WRITE, 1);
+        cache.put("ancient", "too-old");
+        Thread.sleep(2_200);
+
+        assertNull(cache.getStale("ancient"),
+                "data older than ttl + maxStaleTtl must not be resurrected");
+        assertNull(cache.get("ancient"));
+        assertEquals(1, cache.getStats().getEvictions(),
+                "dead stale entry should be physically reclaimed");
+    }
+
+    @Test
+    void negativeMaxStaleTtlIsRejected() {
+        assertThrows(IllegalArgumentException.class, () ->
+                new LRUCache<>(2, 1, LRUCache.ExpirationPolicy.WRITE, -1L));
+    }
+
+    @Test
     void shouldSupportConcurrentAccessDifferentKeys() throws InterruptedException, ExecutionException {
         LRUCache<String, String> cache = new LRUCache<>(100, 300);
         ExecutorService executor = Executors.newFixedThreadPool(10);
