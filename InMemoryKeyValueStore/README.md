@@ -10,9 +10,12 @@ A thread-safe, generic In-Memory Key-Value Store implementation in Java with JSO
 - **Auto-Snapshots**: Background task to periodically save the store's state to a file.
 - **TTL (Time-to-Live)**: Automatic expiration of entries with background cleaner thread.
 - **Atomic Operations**: Includes `putIfAbsent`, `computeIfAbsent`, `computeIfPresent` for thread-safe conditional operations.
+- **Multi-Version Values & Vector Clocks**: Retains concurrent versions per key and uses causal clocks to distinguish sequential updates from real conflicts.
+- **Conflict Resolution**: `LAST_WRITE_WINS`, `MAX_MERGE`, and `MANUAL` strategies, plus optimistic locking (`putIfVersion`) and compare-and-swap.
+- **Bounded Memory**: Soft memory limit with LRU eviction and optional weak-reference values.
 - **Optional Support**: `getOptional()` method for safe null-handling.
 - **Clean Architecture**: Follows standard Maven project structure and clean code principles.
-- **Comprehensive Testing**: 63 JUnit tests with Awaitility for async testing.
+- **Comprehensive Testing**: 92 JUnit tests with Awaitility for async testing.
 
 ## TTL (Time-to-Live) Support
 
@@ -154,6 +157,46 @@ Integer value = store.computeIfAbsent("expensive-key", k -> {
 });
 ```
 
+### Vector Clocks and Conflict Resolution
+
+Every write carries a vector clock whose counters identify the causal history of the value.
+A write first merges its observed causal context (normally the element-wise maximum clock
+from the key's retained versions), then increments the writing node's counter. Because a
+node name is the current thread name in this JVM simulation, use distinct thread names to
+model distinct replicas.
+
+- **Sequential writes replace**: if the new clock dominates the old one (the writer had
+  observed the previous value), the old version is dropped instead of being reported as
+  a conflict.
+- **Concurrent writes are retained**: if two writers branch from the same observed clock,
+  their clocks are concurrent and both versions are kept until resolution.
+- **Fresh keys start fresh**: a brand-new key with no causal history gets a clock containing
+  only the writing node.
+
+```java
+InMemoryKeyValueStore<String, String> store = new InMemoryKeyValueStore<>();
+
+// Two replicas observe the same base state, then write independently.
+VectorClock observed = store.getVectorClock("profile");
+Thread a = new Thread(() -> store.put("profile", "from-A", observed), "replica-A");
+Thread b = new Thread(() -> store.put("profile", "from-B", observed), "replica-B");
+a.start();
+b.start();
+a.join();
+b.join();
+
+// Two concurrent versions are retained (get() returns the most recently written one).
+List<InMemoryKeyValueStore.Entry<String>> versions = store.getConflicts("profile");
+
+// Resolve explicitly. MAX_MERGE keeps a merged clock that dominates both branches.
+store.resolveConflict("profile", "merged", ResolutionStrategy.MaxMerge.INSTANCE);
+```
+
+Normal `put(key, value)` calls capture the key's current causal context immediately
+before writing, so a caller that reads a value and then writes it receives a causal
+update rather than a false conflict. The clock-aware overloads are for replication
+clients that already have an explicitly observed base clock.
+
 ### Working with Custom Objects
 
 ```java
@@ -259,6 +302,20 @@ store.put("d", 4);
 | `computeIfAbsent(K key, Function mapper, long ttlSeconds)` | Same with TTL |
 | `computeIfPresent(K key, BiFunction mapper)` | Computes new value if key is present; can remove entry by returning null |
 
+### Multi-Version and Causal Operations
+
+| Method | Description |
+|--------|-------------|
+| `put(K key, V value, VectorClock observedClock)` | Writes with an explicit causal base; merges it and increments the current node |
+| `put(K key, V value, long ttlSeconds, VectorClock observedClock)` | Same, with TTL |
+| `getVectorClock(K key)` | Returns the latest retained vector clock for a key |
+| `getConflicts(K key)` | Returns all retained versions, including concurrent branches |
+| `getVersion(K key)` | Returns the latest optimistic-lock version, or 0 when absent |
+| `putIfVersion(K key, V value, long expectedVersion)` | Applies the write only when the version matches |
+| `compareAndSet(K key, V expectedValue, V newValue)` | Applies the write only when the current value matches |
+| `resolveConflict(K key, V resolvedValue, ResolutionStrategy strategy)` | Collapses a conflict with `LAST_WRITE_WINS`, `MAX_MERGE`, or `MANUAL` |
+| `getMetrics()` | Returns counters for gets, puts, hits, misses, deletes, evictions, and conflicts |
+
 ### TTL Operations
 
 | Method | Description |
@@ -295,8 +352,11 @@ The project includes comprehensive JUnit tests covering:
 
 - Basic CRUD operations
 - Null handling
-- Atomic operations
+- Atomic operations and optimistic concurrency
 - Concurrency scenarios
+- Vector-clock causality: sequential updates merge, concurrent branches conflict
+- Conflict resolution strategies (`LAST_WRITE_WINS`, `MAX_MERGE`, `MANUAL`)
+- TTL, memory limits, weak references, and metrics
 - Persistence (save/load/merge)
 - Auto-snapshot functionality
 - Edge cases and error handling

@@ -264,9 +264,39 @@ public class InMemoryKeyValueStore<K, V> {
     }
 
     public V put(K key, V value, long ttlSeconds) {
-        long start = System.nanoTime();
         validateNotNull(key, "Key");
         validateNotNull(value, "Value");
+        return putInternal(key, value, ttlSeconds, observedClock(key));
+    }
+
+    /**
+     * Writes a value using a caller-supplied causal context. The context is merged with
+     * the writer's node counter and then incremented before insertion. Two replicas that
+     * pass the same base context from different nodes therefore produce <em>concurrent</em>
+     * clocks, and both versions are retained for conflict resolution.
+     *
+     * <p>Ordinary {@link #put(Object, Object)} calls obtain the context from the store
+     * immediately before the write; this overload is intended for callers that already
+     * know which causal state they observed (for example a replication client).</p>
+     *
+     * @param observedClock the causal state observed by the writer (must not be null)
+     */
+    public V put(K key, V value, VectorClock observedClock) {
+        return put(key, value, defaultTTLSeconds, observedClock);
+    }
+
+    /**
+     * Clock-aware variant of {@link #put(Object, Object, long)}.
+     */
+    public V put(K key, V value, long ttlSeconds, VectorClock observedClock) {
+        validateNotNull(key, "Key");
+        validateNotNull(value, "Value");
+        validateNotNull(observedClock, "ObservedClock");
+        return putInternal(key, value, ttlSeconds, observedClock);
+    }
+
+    private V putInternal(K key, V value, long ttlSeconds, VectorClock observedClock) {
+        long start = System.nanoTime();
         try {
             final long now = System.currentTimeMillis();
             final String nodeId = Thread.currentThread().getName();
@@ -274,29 +304,31 @@ public class InMemoryKeyValueStore<K, V> {
                     ? now + TimeUnit.SECONDS.toMillis(ttlSeconds) : null;
 
             final V[] previous = (V[]) new Object[1];
+            final boolean[] applied = {false};
             store.compute(key, (k, versions) -> {
-                if (versions == null || versions.isEmpty()) {
-                    Entry<V> e = new Entry<>(value, expiresAt, 1L, now,
-                            nextClock(nodeId), useWeakReferences);
-                    previous[0] = null;
-                    metrics.incrementPuts();
-                    return List.of(e);
+                Entry<V> currentLatest = versions == null || versions.isEmpty() ? null : latest(versions);
+                Entry<V> e = new Entry<>(value, expiresAt,
+                        currentLatest == null ? 1L : currentLatest.getVersion() + 1, now,
+                        nextClock(nodeId, observedClock), useWeakReferences);
+
+                final boolean[] conflicted = {false};
+                List<Entry<V>> merged = mergeWrite(versions, e, applied, conflicted);
+                if (applied[0]) {
+                    previous[0] = currentLatest == null ? null : currentLatest.getValue();
+                    if (conflicted[0]) {
+                        metrics.incrementConflicts();
+                    } else {
+                        metrics.incrementPuts();
+                    }
+                } else {
+                    previous[0] = currentLatest == null ? null : currentLatest.getValue();
                 }
-                Entry<V> latest = latest(versions);
-                Entry<V> e = new Entry<>(value, expiresAt, latest.getVersion() + 1, now,
-                        nextClock(nodeId), useWeakReferences);
-                if (conflicts(latest.getVectorClock(), e.getVectorClock())) {
-                    metrics.incrementConflicts();
-                    List<Entry<V>> copy = new ArrayList<>(versions);
-                    copy.add(e);
-                    return copy;
-                }
-                previous[0] = latest.getValue();
-                metrics.incrementPuts();
-                return List.of(e);
+                return merged;
             });
-            memoryManager.registerInsert(key, value, now);
-            memoryManager.enforceLimit(this::removeKeyForEviction);
+            if (applied[0]) {
+                memoryManager.registerInsert(key, value, now);
+                memoryManager.enforceLimit(this::removeKeyForEviction);
+            }
             return previous[0];
         } finally {
             logSlowIfNeeded(System.nanoTime() - start, "put", key);
@@ -436,7 +468,7 @@ public class InMemoryKeyValueStore<K, V> {
                 }
                 ok[0] = true;
                 Entry<V> e = new Entry<>(value, expiresAt, expectedVersion + 1, now,
-                        nextClock(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 metrics.incrementPuts();
                 return List.of(e);
             });
@@ -477,7 +509,7 @@ public class InMemoryKeyValueStore<K, V> {
                 }
                 ok[0] = true;
                 Entry<V> e = new Entry<>(newValue, expiresAt, latest.getVersion() + 1, now,
-                        nextClock(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 metrics.incrementPuts();
                 return List.of(e);
             });
@@ -509,23 +541,24 @@ public class InMemoryKeyValueStore<K, V> {
                 V value = e.getValue();
                 validateNotNull(key, "Key");
                 validateNotNull(value, "Value");
+                final VectorClock observed = observedClock(key);
                 store.compute(key, (k, versions) -> {
-                    if (versions == null || versions.isEmpty()) {
-                        metrics.incrementPuts();
-                        return List.of(new Entry<>(value, expiresAt, 1L, now,
-                                nextClock(nodeId), useWeakReferences));
+                    Entry<V> currentLatest = versions == null || versions.isEmpty() ? null : latest(versions);
+                    Entry<V> nv = new Entry<>(value, expiresAt,
+                            currentLatest == null ? 1L : currentLatest.getVersion() + 1, now,
+                            nextClock(nodeId, observed), useWeakReferences);
+
+                    final boolean[] applied = {false};
+                    final boolean[] conflicted = {false};
+                    List<Entry<V>> merged = mergeWrite(versions, nv, applied, conflicted);
+                    if (applied[0]) {
+                        if (conflicted[0]) {
+                            metrics.incrementConflicts();
+                        } else {
+                            metrics.incrementPuts();
+                        }
                     }
-                    Entry<V> latest = latest(versions);
-                    Entry<V> nv = new Entry<>(value, expiresAt, latest.getVersion() + 1, now,
-                            nextClock(nodeId), useWeakReferences);
-                    if (conflicts(latest.getVectorClock(), nv.getVectorClock())) {
-                        metrics.incrementConflicts();
-                        List<Entry<V>> copy = new ArrayList<>(versions);
-                        copy.add(nv);
-                        return copy;
-                    }
-                    metrics.incrementPuts();
-                    return List.of(nv);
+                    return merged;
                 });
                 memoryManager.registerInsert(key, value, now);
             }
@@ -605,19 +638,15 @@ public class InMemoryKeyValueStore<K, V> {
                         .max(Comparator.comparingLong(Entry::getLastWriteMillis)).orElse(latest);
                 resolved = new Entry<>(newest.getValue(), newest.getExpiresAtEpochMillis(),
                         newest.getVersion() + 1, now,
-                        nextClock(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
             } else if (strategy instanceof ResolutionStrategy.MaxMerge) {
-                VectorClock merged = new VectorClock();
-                for (Entry<V> en : versions) {
-                    merged = merged.merge(en.getVectorClock());
-                }
                 resolved = new Entry<>(resolvedValue, latest.getExpiresAtEpochMillis(),
                         latest.getVersion() + 1, now,
-                        merged.increment(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
             } else { // MANUAL
                 resolved = new Entry<>(resolvedValue, latest.getExpiresAtEpochMillis(),
                         latest.getVersion() + 1, now,
-                        nextClock(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
             }
             metrics.incrementPuts();
             return List.of(resolved);
@@ -664,7 +693,7 @@ public class InMemoryKeyValueStore<K, V> {
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty() || allExpired(versions)) {
                     Entry<V> e = new Entry<>(value, expiresAt, 1L, now,
-                            nextClock(nodeId), useWeakReferences);
+                            nextClock(nodeId, new VectorClock()), useWeakReferences);
                     result[0] = null;
                     metrics.incrementPuts();
                     return List.of(e);
@@ -703,7 +732,7 @@ public class InMemoryKeyValueStore<K, V> {
                     validateNotNull(nv, "Computed value");
                     Long expiresAt = ttlSeconds > 0 ? now + TimeUnit.SECONDS.toMillis(ttlSeconds) : null;
                     Entry<V> e = new Entry<>(nv, expiresAt, 1L, now,
-                            nextClock(nodeId), useWeakReferences);
+                            nextClock(nodeId, new VectorClock()), useWeakReferences);
                     result[0] = nv;
                     inserted[0] = true;
                     metrics.incrementPuts();
@@ -746,7 +775,7 @@ public class InMemoryKeyValueStore<K, V> {
                 }
                 validateNotNull(nv, "Remapped value");
                 Entry<V> e = new Entry<>(nv, latest.getExpiresAtEpochMillis(), latest.getVersion() + 1, now,
-                        nextClock(nodeId), useWeakReferences);
+                        nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 result[0] = nv;
                 metrics.incrementPuts();
                 return List.of(e);
@@ -1002,12 +1031,112 @@ public class InMemoryKeyValueStore<K, V> {
 
     // ==================== Private Helpers ====================
 
-    /** Builds the next vector clock for the current writer node. Each node keeps its own
-     * monotonically increasing counter, so two writers on different nodes produce *concurrent*
-     * clocks (a genuine conflict), while repeated writes from the same node dominate previous ones. */
-    private VectorClock nextClock(String nodeId) {
-        long counter = nodeCounters.merge(nodeId, 1L, Long::sum);
-        return new VectorClock(java.util.Map.of(nodeId, counter));
+    /**
+     * Returns the active causal context for {@code key}: the element-wise maximum of every
+     * retained version's clock. Expired or garbage-collected versions do not contribute.
+     */
+    private VectorClock observedClock(K key) {
+        return maxClock(activeVersions(store.get(key)));
+    }
+
+    /** Merges every retained clock into one element-wise maximum clock. */
+    private VectorClock maxClock(List<Entry<V>> versions) {
+        VectorClock merged = new VectorClock();
+        if (versions == null) {
+            return merged;
+        }
+        for (Entry<V> entry : versions) {
+            if (entry.getVectorClock() != null) {
+                merged = merged.merge(entry.getVectorClock());
+            }
+        }
+        return merged;
+    }
+
+    /** @return the versions that can still participate in a write/conflict decision. */
+    private List<Entry<V>> activeVersions(List<Entry<V>> versions) {
+        if (versions == null || versions.isEmpty()) {
+            return List.of();
+        }
+        List<Entry<V>> active = new ArrayList<>(versions.size());
+        for (Entry<V> entry : versions) {
+            if (!entry.isExpired() && entry.getValue() != null) {
+                active.add(entry);
+            }
+        }
+        return active;
+    }
+
+    /**
+     * Inserts {@code incoming} into the version list according to causality.
+     *
+     * <ul>
+     *   <li>If the incoming clock dominates an old clock, the old version is superseded and dropped.</li>
+     *   <li>If the clocks are concurrent, the old version is retained and the incoming version is appended.</li>
+     *   <li>If an old clock dominates the incoming clock, the incoming write is stale and is discarded.</li>
+     * </ul>
+     *
+     * @param applied    set to {@code true} when the incoming version becomes part of the store
+     * @param conflicted set to {@code true} when at least one concurrent version was retained
+     * @return the replacement version list
+     */
+    private List<Entry<V>> mergeWrite(List<Entry<V>> versions, Entry<V> incoming,
+                                      boolean[] applied, boolean[] conflicted) {
+        List<Entry<V>> active = activeVersions(versions);
+        if (active.isEmpty()) {
+            applied[0] = true;
+            return List.of(incoming);
+        }
+
+        VectorClock incomingClock = incoming.getVectorClock();
+        List<Entry<V>> retained = new ArrayList<>(active.size() + 1);
+        boolean concurrent = false;
+
+        for (Entry<V> existing : active) {
+            VectorClock existingClock = existing.getVectorClock();
+            if (existingClock == null) {
+                retained.add(existing);
+                concurrent = true;
+                continue;
+            }
+            if (incomingClock.dominates(existingClock)) {
+                continue; // incoming supersedes this version
+            }
+            if (existingClock.dominates(incomingClock)) {
+                // The store already has a causally newer version; never resurrect an older write.
+                applied[0] = false;
+                conflicted[0] = false;
+                return active;
+            }
+            if (incomingClock.equals(existingClock)) {
+                continue; // duplicate causal version; replace rather than duplicate the list
+            }
+            retained.add(existing);
+            concurrent = true;
+        }
+
+        if (concurrent) {
+            retained.add(incoming);
+            applied[0] = true;
+            conflicted[0] = true;
+            return retained;
+        }
+
+        applied[0] = true;
+        conflicted[0] = false;
+        return List.of(incoming);
+    }
+
+    /** Builds the next vector clock for the current writer node by merging the observed causal
+     * context with the node's monotonic counter. A fresh key starts with an empty context, so the
+     * first write is just {@code {nodeId: 1}} (unless that node has already advanced elsewhere). */
+    private VectorClock nextClock(String nodeId, VectorClock observed) {
+        VectorClock base = observed == null ? new VectorClock() : observed;
+        long counter = nodeCounters.compute(nodeId, (id, current) -> {
+            long next = current == null ? 1L : current + 1L;
+            return Math.max(next, base.getCounter(id) + 1L);
+        });
+        return base.merge(new VectorClock(Map.of(nodeId, counter)));
     }
 
     private boolean removeKeyForEviction(K key) {
@@ -1018,11 +1147,6 @@ public class InMemoryKeyValueStore<K, V> {
             return true;
         }
         return false;
-    }
-
-    /** Detects a conflict: clocks are concurrent (neither dominates) but not identical. */
-    private boolean conflicts(VectorClock a, VectorClock b) {
-        return a.compare(b) == 0 && !a.equals(b);
     }
 
     private Entry<V> latest(List<Entry<V>> versions) {

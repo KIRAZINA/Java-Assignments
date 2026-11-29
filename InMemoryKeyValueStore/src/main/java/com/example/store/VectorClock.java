@@ -146,6 +146,23 @@ public class VectorClock {
 
     /**
      * @param other the other clock (must not be null)
+     * @return {@code true} when this clock is strictly newer than {@code other}
+     *         (every component is at least as large and at least one is larger)
+     */
+    public boolean dominates(VectorClock other) {
+        return compare(other) > 0;
+    }
+
+    /**
+     * @param other the other clock (must not be null)
+     * @return {@code true} when neither clock dominates the other and they are not equal
+     */
+    public boolean isConcurrent(VectorClock other) {
+        return compare(other) == 0 && !equals(other);
+    }
+
+    /**
+     * @param other the other clock (must not be null)
      * @return true if the two clocks are byte-for-byte equal
      */
     @Override

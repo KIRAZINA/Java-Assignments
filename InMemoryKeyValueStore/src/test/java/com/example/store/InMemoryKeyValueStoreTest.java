@@ -912,38 +912,155 @@ public class InMemoryKeyValueStoreTest {
     // ==================== Task 3: Distributed Systems ====================
 
     @Test
-    void testVectorClockConflict() throws InterruptedException {
+    void testFreshKeyStartsWithSingleNodeClock() throws InterruptedException {
         InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+        Thread writer = new Thread(() -> s.put("key", "value"), "node-1");
+        writer.start();
+        writer.join();
+
+        assertEquals(Map.of("node-1", 1L), s.getVectorClock("key").getClock());
+        assertEquals(1, s.getConflicts("key").size());
+    }
+
+    @Test
+    void testSequentialCrossNodeWritesMergeClocksWithoutConflict() throws InterruptedException {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+
         Thread a = new Thread(() -> s.put("key", "fromA"), "A");
-        Thread b = new Thread(() -> s.put("key", "fromB"), "B");
         a.start();
         a.join();
+
+        // B observes A's write before writing, so B happens-after A rather than concurrently.
+        Thread b = new Thread(() -> {
+            assertEquals("fromA", s.get("key"));
+            s.put("key", "fromB");
+        }, "B");
         b.start();
         b.join();
 
-        List<InMemoryKeyValueStore.Entry<String>> conflicts = s.getConflicts("key");
-        assertEquals(2, conflicts.size());
+        assertEquals(1, s.getConflicts("key").size(), "sequential writes must collapse to one version");
+        assertEquals("fromB", s.get("key"));
+        assertEquals(0L, s.getMetrics().get("conflicts"));
 
-        boolean hasA = conflicts.stream()
-                .anyMatch(e -> e.getVectorClock().getCounter("A") == 1 && e.getVectorClock().getCounter("B") == 0);
-        boolean hasB = conflicts.stream()
-                .anyMatch(e -> e.getVectorClock().getCounter("B") == 1 && e.getVectorClock().getCounter("A") == 0);
-        assertTrue(hasA, "expected a version written by node A");
-        assertTrue(hasB, "expected a version written by node B");
+        VectorClock clock = s.getVectorClock("key");
+        assertEquals(1L, clock.getCounter("A"));
+        assertEquals(1L, clock.getCounter("B"));
+    }
+
+    @Test
+    void testConcurrentBranchesFromSameBaseRetainBothVersions() throws InterruptedException {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+        VectorClock base = new VectorClock();
+
+        writeConcurrentBranches(s, "key", "fromA", "fromB", base);
+
+        List<InMemoryKeyValueStore.Entry<String>> versions = s.getConflicts("key");
+        assertEquals(2, versions.size(), "branches from the same base clock must conflict");
+        assertEquals(1L, s.getMetrics().get("conflicts"));
+
+        VectorClock branchA = versions.stream()
+                .filter(e -> "fromA".equals(e.getValue()))
+                .findFirst().orElseThrow().getVectorClock();
+        VectorClock branchB = versions.stream()
+                .filter(e -> "fromB".equals(e.getValue()))
+                .findFirst().orElseThrow().getVectorClock();
+
+        assertEquals(1L, branchA.getCounter("A"));
+        assertEquals(0L, branchA.getCounter("B"));
+        assertEquals(1L, branchB.getCounter("B"));
+        assertEquals(0L, branchB.getCounter("A"));
+        assertTrue(branchA.isConcurrent(branchB));
+    }
+
+    @Test
+    void testWriteAfterConflictMergesEveryUnresolvedBranch() throws InterruptedException {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+        writeConcurrentBranches(s, "key", "fromA", "fromB", new VectorClock());
+        assertEquals(2, s.getConflicts("key").size());
+
+        Thread c = new Thread(() -> s.put("key", "fromC"), "C");
+        c.start();
+        c.join();
+
+        assertEquals(1, s.getConflicts("key").size(),
+                "a new write must merge the element-wise maximum of all unresolved branches");
+        assertEquals("fromC", s.get("key"));
+        VectorClock clock = s.getVectorClock("key");
+        assertEquals(1L, clock.getCounter("A"));
+        assertEquals(1L, clock.getCounter("B"));
+        assertEquals(1L, clock.getCounter("C"));
     }
 
     @Test
     void testResolveConflictManual() throws InterruptedException {
         InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
-        Thread a = new Thread(() -> s.put("key", "fromA"), "A");
-        Thread b = new Thread(() -> s.put("key", "fromB"), "B");
-        a.start(); a.join();
-        b.start(); b.join();
+        writeConcurrentBranches(s, "key", "fromA", "fromB", new VectorClock());
 
         assertEquals(2, s.getConflicts("key").size());
         s.resolveConflict("key", "resolved", ResolutionStrategy.Manual.INSTANCE);
         assertEquals(1, s.getConflicts("key").size());
         assertEquals("resolved", s.get("key"));
+    }
+
+    @Test
+    void testResolveConflictLastWriteWins() throws InterruptedException {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+        writeConcurrentBranches(s, "key", "fromA", "fromB", new VectorClock());
+        String newest = s.get("key");
+
+        s.resolveConflict("key", "ignored", ResolutionStrategy.LastWriteWins.INSTANCE);
+
+        assertEquals(1, s.getConflicts("key").size());
+        assertEquals(newest, s.get("key"));
+        assertTrue(s.getVectorClock("key").getCounter("A") >= 1L);
+        assertTrue(s.getVectorClock("key").getCounter("B") >= 1L);
+    }
+
+    @Test
+    void testResolveConflictMaxMerge() throws InterruptedException {
+        InMemoryKeyValueStore<String, String> s = new InMemoryKeyValueStore<>();
+        writeConcurrentBranches(s, "key", "fromA", "fromB", new VectorClock());
+
+        s.resolveConflict("key", "merged", ResolutionStrategy.MaxMerge.INSTANCE);
+
+        assertEquals(1, s.getConflicts("key").size());
+        assertEquals("merged", s.get("key"));
+        VectorClock resolved = s.getVectorClock("key");
+        assertEquals(1L, resolved.getCounter("A"));
+        assertEquals(1L, resolved.getCounter("B"));
+    }
+
+    private static void writeConcurrentBranches(InMemoryKeyValueStore<String, String> store,
+                                                String key, String valueA, String valueB,
+                                                VectorClock base) throws InterruptedException {
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(2);
+        Thread a = new Thread(() -> {
+            try {
+                start.await();
+                store.put(key, valueA, 0, base);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+        }, "A");
+        Thread b = new Thread(() -> {
+            try {
+                start.await();
+                store.put(key, valueB, 0, base);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+        }, "B");
+        a.start();
+        b.start();
+        start.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        a.join();
+        b.join();
     }
 
     @Test
