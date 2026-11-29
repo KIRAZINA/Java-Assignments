@@ -181,7 +181,7 @@ public class GitProtocolErrorTest {
                 hash.getBytes(StandardCharsets.UTF_8));
         assertTrue(ref.status() == 200 || ref.status() == 201, () -> "ref status: " + ref.status());
 
-        Path work = Files.createTempDirectory("minigit-protocol-error-clone");
+        Path work = Files.createDirectories(tempDir.resolve("protocol-error-clone"));
         ExecResult result = exec(work, "git", "-c", "init.defaultBranch=main",
                 "clone", h.baseUrl() + "/", "target");
 

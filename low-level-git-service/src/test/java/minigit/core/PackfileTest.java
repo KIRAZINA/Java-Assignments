@@ -144,20 +144,44 @@ public class PackfileTest {
 
     public static class HttpServerTestHarness implements AutoCloseable {
         private final minigit.server.HttpServer server;
-        private final Thread thread;
+        private Thread thread;
         private final String baseUrl;
 
         public HttpServerTestHarness(Path repoDir) throws IOException {
             server = new minigit.server.HttpServer(0, repoDir.toString());
-            thread = new Thread(() -> {
+            thread = newServerThread();
+            thread.start();
+            waitForServer();
+            baseUrl = "http://localhost:" + server.getPort();
+        }
+
+        private Thread newServerThread() {
+            return new Thread(() -> {
                 try {
                     server.start();
                 } catch (IOException ignored) {
                 }
-            });
+            }, "minigit-test-http-server");
+        }
+
+        /**
+         * Stops and restarts the server on the same port and repository. Used by recovery tests:
+         * startup must replay the WAL before accepting the first request after the restart.
+         */
+        public void restart() {
+            server.stop();
+            try {
+                thread.join(5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while stopping test server", e);
+            }
+            if (thread.isAlive()) {
+                throw new IllegalStateException("Old test server thread did not terminate");
+            }
+            thread = newServerThread();
             thread.start();
             waitForServer();
-            baseUrl = "http://localhost:" + server.getPort();
         }
 
         public void init() throws IOException {

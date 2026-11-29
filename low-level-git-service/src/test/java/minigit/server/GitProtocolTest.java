@@ -10,29 +10,36 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
 
 import minigit.core.PackfileParser;
 import minigit.core.PackfileTest.HttpResponse;
 import minigit.core.PackfileTest.HttpServerTestHarness;
 import minigit.model.GitObject;
 import minigit.model.ObjectType;
+import minigit.model.Ref;
+import minigit.util.PathUtils;
 import minigit.util.PktLine;
 
 /**
  * Tests for the Git smart HTTP protocol implementation (Task 5):
  * discovery advertisement, upload-pack fetches, receive-pack pushes,
  * plus end-to-end verification with a REAL git binary when available.
+ * The native suite also covers branches, lightweight tags, thin/delta pushes,
+ * parallel fetch/pull, and WAL recovery followed by an immediate push retry.
  */
 public class GitProtocolTest {
 
@@ -187,7 +194,7 @@ public class GitProtocolTest {
     @Test
     public void testRealGitCloneEmptyRepository() throws Exception {
         assumeTrue(gitAvailable(), "git binary not available");
-        Path work = Files.createTempDirectory("minigit-empty-clone");
+        Path work = newWorkDir("empty-clone");
         ExecResult result = exec(work, "git", "-c", "init.defaultBranch=main",
                 "clone", h.baseUrl() + "/", "empty");
         assertEquals(0, result.exitCode(), () -> "clone failed: " + result.output());
@@ -202,7 +209,7 @@ public class GitProtocolTest {
     public void testRealGitCommitPushAndReClone() throws Exception {
         assumeTrue(gitAvailable(), "git binary not available");
 
-        Path work = Files.createTempDirectory("minigit-e2e");
+        Path work = newWorkDir("e2e");
         String url = h.baseUrl() + "/";
 
         ExecResult clone1 = exec(work, "git", "-c", "init.defaultBranch=main",
@@ -245,7 +252,7 @@ public class GitProtocolTest {
     public void testRealGitSecondPushWithDeltaPack() throws Exception {
         assumeTrue(gitAvailable(), "git binary not available");
 
-        Path work = Files.createTempDirectory("minigit-delta-e2e");
+        Path work = newWorkDir("delta-e2e");
         String url = h.baseUrl() + "/";
         ExecResult clone = exec(work, "git", "-c", "init.defaultBranch=main",
                 "clone", url, "repo");
@@ -273,8 +280,10 @@ public class GitProtocolTest {
         ExecResult second = exec(repo, "git", "-c", "user.email=t@e.com",
                 "-c", "user.name=T", "commit", "-m", "small change to large file");
         assertEquals(0, second.exitCode(), () -> "second commit failed: " + second.output());
-        ExecResult secondPush = exec(repo, "git", "push", "origin", "main");
-        assertEquals(0, secondPush.exitCode(), () -> "delta push failed: " + secondPush.output());
+        ExecResult secondPush = execWithTrace(repo, "git", "push", "--progress",
+                "--thin", "origin", "main");
+        assertSuccess(secondPush, "delta push");
+        assertDeltaAndThin(secondPush.output());
 
         ExecResult clone2 = exec(work, "git", "-c", "init.defaultBranch=main",
                 "clone", url, "repo2");
@@ -286,7 +295,198 @@ public class GitProtocolTest {
         assertEquals(changed, checkedOut);
     }
 
+    /**
+     * Full native Git lifecycle: clone, branch, lightweight tag, two commits, a
+     * delta/thin push, and simultaneous fetch + pull from independent clones.
+     */
+    @Test
+    public void testRealGitFullLifecycleBranchesTagsAndParallelFetchPull() throws Exception {
+        assumeTrue(gitAvailable(), "git binary not available");
+        Path work = newWorkDir("lifecycle");
+        String url = h.baseUrl() + "/";
+
+        ExecResult initialClone = exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo1");
+        assertSuccess(initialClone, "initial clone");
+        Path repo1 = work.resolve("repo1");
+
+        StringBuilder content = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            content.append("line ").append(i)
+                    .append(" alpha beta gamma delta epsilon\n");
+        }
+        Files.writeString(repo1.resolve("large.txt"), content.toString());
+        assertSuccess(exec(repo1, "git", "add", "large.txt"), "add large file");
+        assertSuccess(commit(repo1, "initial large file"), "initial commit");
+        assertSuccess(exec(repo1, "git", "push", "origin", "main"), "initial push");
+
+        // Consumers cloned before later refs move; they must converge independently.
+        assertSuccess(exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo2"), "second clone");
+        assertSuccess(exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo3"), "third clone");
+        Path repo2 = work.resolve("repo2");
+        Path repo3 = work.resolve("repo3");
+
+        assertSuccess(exec(repo1, "git", "checkout", "-b", "feature"), "create branch");
+        Files.writeString(repo1.resolve("feature.txt"), "feature work\n");
+        assertSuccess(exec(repo1, "git", "add", "feature.txt"), "add feature file");
+        assertSuccess(commit(repo1, "feature commit"), "feature commit");
+        String featureHead = head(repo1);
+        assertSuccess(exec(repo1, "git", "tag", "feature-v1"), "create lightweight tag");
+        assertSuccess(exec(repo1, "git", "push", "-u", "origin", "feature"),
+                "push feature branch");
+        assertSuccess(exec(repo1, "git", "push", "origin", "feature-v1"),
+                "push feature tag");
+
+        assertEquals(featureHead,
+                h.request("GET", "/refs/heads/feature", null).bodyAsString().trim());
+        assertEquals(featureHead,
+                h.request("GET", "/refs/tags/feature-v1", null).bodyAsString().trim());
+        ExecResult remoteRefs = exec(repo1, "git", "ls-remote", "origin");
+        assertSuccess(remoteRefs, "ls-remote");
+        assertTrue(remoteRefs.output().contains(featureHead + "\trefs/heads/feature"),
+                () -> "branch not advertised: " + remoteRefs.output());
+        assertTrue(remoteRefs.output().contains(featureHead + "\trefs/tags/feature-v1"),
+                () -> "tag not advertised: " + remoteRefs.output());
+
+        assertSuccess(exec(repo1, "git", "checkout", "main"), "return to main");
+        String changed = content.toString().replace(
+                "line 2000 alpha beta gamma delta epsilon",
+                "line 2000 alpha beta gamma delta EPSILON-changed");
+        Files.writeString(repo1.resolve("large.txt"), changed);
+        assertSuccess(exec(repo1, "git", "add", "large.txt"), "add main change");
+        assertSuccess(commit(repo1, "main change"), "main commit");
+        String mainHead = head(repo1);
+
+        ExecResult mainPush = execWithTrace(repo1, "git", "push", "--progress",
+                "--thin", "origin", "main");
+        assertSuccess(mainPush, "delta main push");
+        assertDeltaAndThin(mainPush.output());
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ExecResult> fetch = pool.submit(() -> exec(repo2, "git", "fetch", "origin"));
+            Future<ExecResult> pull = pool.submit(
+                    () -> exec(repo3, "git", "pull", "--ff-only", "origin", "main"));
+            assertSuccess(fetch.get(90, TimeUnit.SECONDS), "parallel fetch");
+            assertSuccess(pull.get(90, TimeUnit.SECONDS), "parallel pull");
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertEquals(mainHead, exec(repo2, "git", "rev-parse", "refs/remotes/origin/main")
+                .output().trim());
+        assertEquals(mainHead, head(repo3));
+        assertEquals(changed, Files.readString(repo3.resolve("large.txt"))
+                .replace("\r\n", "\n"));
+        assertEquals(featureHead, exec(repo2, "git", "rev-parse", "refs/tags/feature-v1")
+                .output().trim());
+    }
+
+    /**
+     * Simulates a process death between WAL BEGIN and COMMIT, restarts the same server,
+     * verifies rollback, then immediately retries the native push from the same clone.
+     */
+    @Test
+    public void testRealGitPushRetriesAfterServerRestartRecoversWal() throws Exception {
+        assumeTrue(gitAvailable(), "git binary not available");
+        Path work = newWorkDir("recovery");
+        String url = h.baseUrl() + "/";
+        assertSuccess(exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "repo"), "initial clone");
+        Path repo = work.resolve("repo");
+
+        Files.writeString(repo.resolve("baseline.txt"), "baseline\n");
+        assertSuccess(exec(repo, "git", "add", "baseline.txt"), "add baseline");
+        assertSuccess(commit(repo, "baseline commit"), "baseline commit");
+        assertSuccess(exec(repo, "git", "push", "origin", "main"), "baseline push");
+
+        // This commit is created locally while the old server is still running, then pushed
+        // immediately after restart; it is the retry payload the CLI must not lose.
+        Files.writeString(repo.resolve("retry.txt"), "written while server is down\n");
+        assertSuccess(exec(repo, "git", "add", "retry.txt"), "add retry file");
+        assertSuccess(commit(repo, "retry commit"), "retry commit");
+        String retryHash = head(repo);
+
+        GitObject orphan = new GitObject(ObjectType.BLOB,
+                "orphan from uncommitted transaction\n".getBytes(StandardCharsets.UTF_8));
+        Path orphanPath = PathUtils.getObjectPath(tempDir, orphan.getHash());
+        Files.createDirectories(orphanPath.getParent());
+        Files.write(orphanPath, orphan.serialize());
+
+        String crashRef = "refs/heads/uncommitted-crash";
+        Path crashRefPath = PathUtils.getRefPath(tempDir, "heads/uncommitted-crash");
+        Files.createDirectories(crashRefPath.getParent());
+        Files.writeString(crashRefPath, Ref.direct(crashRef, orphan.getHash()).serialize());
+
+        String tx = "tx-server-restart";
+        String records = "BEGIN " + tx + "\n"
+                + "WRITE_OBJECT " + tx + " " + orphan.getHash() + "\n"
+                + "UPDATE_REF " + tx + " " + crashRef + " - " + orphan.getHash() + "\n";
+        Path wal = tempDir.resolve(".mini-git/transactions/wal.log");
+        Files.writeString(wal, records, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        assertTrue(Files.exists(orphanPath));
+        assertTrue(Files.exists(crashRefPath));
+
+        h.restart();
+
+        assertFalse(Files.exists(orphanPath), "uncommitted object must be deleted on recovery");
+        assertFalse(Files.exists(crashRefPath), "uncommitted ref must be rolled back on recovery");
+        assertEquals(404, h.request("GET", "/objects/" + orphan.getHash(), null).status());
+        assertEquals(404,
+                h.request("GET", "/refs/heads/uncommitted-crash", null).status());
+
+        ExecResult retry = exec(repo, "git", "push", "origin", "main");
+        assertSuccess(retry, "push retry after restart");
+        assertEquals(retryHash,
+                h.request("GET", "/refs/heads/main", null).bodyAsString().trim());
+
+        assertSuccess(exec(work, "git", "-c", "init.defaultBranch=main",
+                "clone", url, "verify"), "clone after recovery");
+        assertEquals("written while server is down\n",
+                Files.readString(work.resolve("verify/retry.txt")).replace("\r\n", "\n"));
+    }
+
     // ==================== helpers ====================
+
+    /** Creates a per-test working directory beneath the JUnit-managed temp root. */
+    private Path newWorkDir(String name) throws IOException {
+        Path work = tempDir.resolve(name);
+        Files.createDirectories(work);
+        return work;
+    }
+
+    /** Commits with a deterministic identity so native Git does not depend on global config. */
+    private ExecResult commit(Path repo, String message) throws Exception {
+        return exec(repo, "git", "-c", "user.email=t@e.com", "-c", "user.name=T",
+                "commit", "-m", message);
+    }
+
+    private String head(Path repo) throws Exception {
+        ExecResult result = exec(repo, "git", "rev-parse", "HEAD");
+        assertSuccess(result, "rev-parse HEAD");
+        return result.output().trim();
+    }
+
+    private static void assertSuccess(ExecResult result, String operation) {
+        assertEquals(0, result.exitCode(), () -> operation + " failed:\n" + result.output());
+    }
+
+    /**
+     * Git emits the pack-objects invocation (with --thin) only under GIT_TRACE. The push
+     * summary reports the number of delta entries, so both checks together prove a thin
+     * delta upload rather than a full-object transfer. This server does not advertise
+     * ofs-delta, so HTTP pushes use REF_DELTA entries and must not require the
+     * --delta-base-offset client flag.
+     */
+    private static void assertDeltaAndThin(String output) {
+        assertTrue(output.contains("--thin"),
+                () -> "push did not request a thin pack:\n" + output);
+        assertTrue(output.matches("(?s).*\\(delta [1-9][0-9]*\\).*"),
+                () -> "push contained no delta objects:\n" + output);
+    }
 
     /** Stores a blob through PUT /objects and returns its hash. */
     private static String storeObject(HttpServerTestHarness harness, String content) throws Exception {
@@ -345,12 +545,24 @@ public class GitProtocolTest {
     }
 
     private ExecResult exec(Path cwd, String... command) throws Exception {
+        return exec(cwd, Map.of(), command);
+    }
+
+    /** Runs Git with command tracing so thin-pack and delta-base arguments are observable. */
+    private ExecResult execWithTrace(Path cwd, String... command) throws Exception {
+        return exec(cwd, Map.of("GIT_TRACE", "1"), command);
+    }
+
+    private ExecResult exec(Path cwd, Map<String, String> environment, String... command)
+            throws Exception {
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(cwd.toFile());
         pb.environment().putIfAbsent("GIT_TERMINAL_PROMPT", "0");
+        pb.environment().putIfAbsent("LC_ALL", "C");
         if (Boolean.getBoolean("git.trace")) {
             pb.environment().put("GIT_TRACE_PACKET", "1");
         }
+        environment.forEach(pb.environment()::put);
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

@@ -103,15 +103,27 @@ public class HttpServer {
     }
     
     /**
-     * Starts the HTTP server.
-     * 
-     * @throws IOException if server cannot be started
+     * Starts the HTTP server. An existing repository is recovered from its WAL before the
+     * listening socket is opened.
+     *
+     * @throws IOException if the socket cannot be opened or repository recovery fails
      */
     public void start() throws IOException {
         if (running) {
             throw new IllegalStateException("Server is already running");
         }
         
+        // An existing repository must be recovered before the first request is accepted:
+        // a previous process may have died after WAL BEGIN but before COMMIT. Startup is the
+        // only safe point to take the exclusive lock without contending with live requests.
+        if (repository.isRepository()) {
+            try {
+                repository.recover();
+            } catch (RuntimeException e) {
+                throw new IOException("Repository recovery failed: " + e.getMessage(), e);
+            }
+        }
+
         serverSocket = new ServerSocket(port);
         // Fix #20: timeout lets the accept() call unblock so `running` can be checked.
         serverSocket.setSoTimeout(ACCEPT_TIMEOUT_MS);

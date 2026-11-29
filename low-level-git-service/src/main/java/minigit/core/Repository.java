@@ -120,6 +120,28 @@ public class Repository {
     }
 
     /**
+     * Replays the write-ahead log after a process restart without reinitializing references.
+     *
+     * <p>This is the startup path for an existing repository: it preserves the current
+     * {@code HEAD} (which may be detached or point at a non-{@code main} branch), while
+     * rolling back any transaction that never reached {@code COMMIT}. New repositories must
+     * still call {@link #initialize()} once to create the directory layout.</p>
+     *
+     * @return number of uncommitted transactions rolled back
+     * @throws IllegalStateException if the directory is not an initialized repository
+     */
+    public int recover() {
+        if (!isRepository()) {
+            throw new IllegalStateException("Repository not initialized: " + gitRoot);
+        }
+        try (RepositoryLockManager.LockHandle ignored = lockManager.acquireWriteLock()) {
+            objectStore.initialize();
+            transactionManager.initialize();
+            return transactionManager.recover();
+        }
+    }
+
+    /**
      * Creates a commit object and updates references as ONE atomic transaction (Task 1).
      * The object write and the HEAD swing are bracketed by WAL records; if anything throws,
      * the transaction is aborted so recovery removes the orphaned object.
