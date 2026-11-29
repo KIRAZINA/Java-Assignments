@@ -1,6 +1,9 @@
 package minigit.util;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -92,6 +95,106 @@ public final class PktLine {
             pos += len;
         }
         return new PktLines(lines, -1);
+    }
+
+    /** Maximum legal Git pkt-line length, including the 4-byte prefix. */
+    public static final int MAX_PACKET_LENGTH = 65520;
+
+    /** One pkt-line frame; {@code length == 0} is a flush-pkt and {@code payload} is null. */
+    public record Packet(int length, String payload) {
+    }
+
+    /**
+     * Reads one pkt-line frame without reading ahead into whatever follows it.
+     * This is important for receive-pack, where the raw packfile starts immediately
+     * after the flush-pkt: any buffered read-ahead would consume pack bytes.
+     *
+     * @param in source stream
+     * @return packet, or null at EOF
+     * @throws IOException if the frame is truncated or malformed
+     */
+    public static Packet readPacket(InputStream in) throws IOException {
+        int b0 = in.read();
+        if (b0 == -1) {
+            return null;
+        }
+        int b1 = in.read();
+        int b2 = in.read();
+        int b3 = in.read();
+        if (b1 == -1 || b2 == -1 || b3 == -1) {
+            throw new EOFException("Truncated pkt-line length");
+        }
+        int length = hexValue(b0, b1, b2, b3);
+        if (length == 0) {
+            return new Packet(0, null);
+        }
+        if (length == 1 || length == 2) {
+            return new Packet(length, null);
+        }
+        if (length < 4 || length > MAX_PACKET_LENGTH) {
+            throw new IOException("Invalid pkt-line length: " + length);
+        }
+        byte[] payload = new byte[length - 4];
+        int offset = 0;
+        while (offset < payload.length) {
+            int n = in.read(payload, offset, payload.length - offset);
+            if (n == -1) {
+                throw new EOFException("Truncated pkt-line payload");
+            }
+            offset += n;
+        }
+        return new Packet(length, new String(payload, StandardCharsets.UTF_8));
+    }
+
+    private static int hexValue(int b0, int b1, int b2, int b3) throws IOException {
+        int value = 0;
+        for (int b : new int[]{b0, b1, b2, b3}) {
+            int digit = Character.digit((char) b, 16);
+            if (digit < 0) {
+                throw new IOException("Invalid pkt-line length prefix");
+            }
+            value = (value << 4) | digit;
+        }
+        return value;
+    }
+
+    /**
+     * Reads pkt-lines from a stream until the flush-pkt, leaving the stream positioned
+     * exactly after the flush. Control packets other than flush are ignored.
+     */
+    public static List<String> decodeUntilFlush(InputStream in) throws IOException {
+        List<String> lines = new ArrayList<>();
+        while (true) {
+            Packet packet = readPacket(in);
+            if (packet == null || packet.length() == 0) {
+                return lines;
+            }
+            if (packet.payload() != null) {
+                lines.add(packet.payload());
+            }
+        }
+    }
+
+    /**
+     * Reads pkt-lines until a {@code done} payload or EOF. Used by upload-pack, whose
+     * request continues past the want-list flush with the client's done packet.
+     */
+    public static List<String> decodeUntilDone(InputStream in) throws IOException {
+        List<String> lines = new ArrayList<>();
+        while (true) {
+            Packet packet = readPacket(in);
+            if (packet == null) {
+                return lines;
+            }
+            if (packet.payload() == null) {
+                continue;
+            }
+            String payload = packet.payload();
+            lines.add(payload);
+            if (payload.trim().equals("done")) {
+                return lines;
+            }
+        }
     }
 
     /** Splits a command/want payload at the NUL capability separator, if present. */

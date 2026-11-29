@@ -11,7 +11,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 
 ## Project Status
 
-### ✅ Working (110/110 tests):
+### ✅ Working (119/119 tests):
 - PathUtils: path management
 - Sha1Hasher: SHA-1 hashing
 - ObjectStore: content-addressed object storage
@@ -21,6 +21,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 - CheckpointTest: compaction, crash-safe replacement, periodic scheduling, recovery truncation
 - WALParserTest: tail truncation, NUL padding, fatal middle corruption, valid-prefix preservation
 - RepositoryConcurrencyTest: parallel transactions, GC writer priority, exclusive sweep, bounded wait, lock release
+- PackfileStreamingTest: large pack streaming, chunked HTTP requests/responses, SHA-1 trailer verification
 
 ## Quick Start
 
@@ -64,9 +65,22 @@ For a pure REST workflow, use:
 1. `PUT /objects` — to create the commit object manually
 2. `PUT /refs/heads/main` — to advance the branch reference
 
-## Chunked Transfer-Encoding
-- **Incoming requests:** Supported (parsed manually in `RequestParser`)
-- **Outgoing responses:** Not supported (all responses use `Content-Length`)
+## Streaming Packfiles and Chunked Transfer-Encoding
+
+Packfiles are never materialized as one `byte[]` on the request or response path. `PackfileParser`
+reads entry headers and zlib streams directly from an `InputStream`, and writes entries directly to
+an `OutputStream`; both directions use fixed 64 KB buffers. The trailing SHA-1 checksum is computed
+incrementally as bytes pass through, so a corrupt or truncated pack is rejected after the stream is
+consumed but before the caller applies ref updates.
+
+- **Incoming `Content-Length` bodies:** exposed through a bounded stream, so handlers cannot read past
+  the request body.
+- **Incoming `Transfer-Encoding: chunked` bodies:** decoded incrementally by `ChunkedInputStream`
+  (chunk sizes, extensions, CRLF framing, and trailers), with no whole-body buffer.
+- **Outgoing pack responses:** written with `ChunkedOutputStream` and `Transfer-Encoding: chunked`.
+  `ResponseWriter` emits chunks of at most 64 KB and always terminates the response with the zero
+  chunk; no `Content-Length` is sent for these responses.
+- **Buffers:** zlib inflation/deflation, pack copying, and body copying share a 64 KB limit.
 
 ## Transactions, WAL, and Checkpoints
 

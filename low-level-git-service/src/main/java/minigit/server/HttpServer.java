@@ -159,7 +159,15 @@ public class HttpServer {
             // Parse the HTTP request
             Request request = RequestParser.parse(inputStream);
             System.out.println("Received: " + request.getMethod() + " " + request.getPath());
-            
+
+            // Large Git pushes may wait for this interim response before sending the body.
+            if (request.hasBody()
+                    && "100-continue".equalsIgnoreCase(request.getHeader("expect"))) {
+                outputStream.write("HTTP/1.1 100 Continue\r\n\r\n"
+                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                outputStream.flush();
+            }
+
             // Route the request
             Response response = router.route(request);
             

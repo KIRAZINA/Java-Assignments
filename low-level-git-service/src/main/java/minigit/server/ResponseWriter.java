@@ -6,13 +6,13 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Writes HTTP responses to OutputStream.
- * Handles proper HTTP response formatting.
+ * Handles proper HTTP response formatting, including streaming chunked bodies.
  */
 public class ResponseWriter {
-    
+
     /**
      * Writes an HTTP response to the output stream.
-     * 
+     *
      * @param response the response to write
      * @param outputStream the output stream to write to
      * @throws IOException if writing fails
@@ -23,19 +23,23 @@ public class ResponseWriter {
                                          response.getStatusCode(),
                                          response.getStatusText());
         outputStream.write(statusLine.getBytes(StandardCharsets.UTF_8));
-        
-        // Write all headers that the Response object already carries
+
+        boolean chunked = response.isChunked() || response.getBodyWriter() != null;
+
+        // Write all headers that the Response object already carries. A chunked
+        // response must not advertise a conflicting Content-Length.
         for (String headerName : response.getHeaders().keySet()) {
+            if (chunked && "content-length".equalsIgnoreCase(headerName)) {
+                continue;
+            }
             String headerValue = response.getHeader(headerName);
             String headerLine = String.format("%s: %s\r\n", headerName, headerValue);
             outputStream.write(headerLine.getBytes(StandardCharsets.UTF_8));
         }
-        
-        // Fix #14: always include Content-Length so HTTP/1.1 keep-alive clients know
-        // when the body ends. Response constructors set it for string/byte bodies;
-        // we only add it here when it was omitted (e.g. status-only responses).
-        // Chunked responses are the exception: framing comes from chunk headers instead.
-        if (response.isChunked()) {
+
+        // Chunked responses derive framing from chunk headers; byte-array responses
+        // always carry Content-Length so HTTP/1.1 clients know where the body ends.
+        if (chunked) {
             if (response.getHeader("transfer-encoding") == null) {
                 outputStream.write("Transfer-Encoding: chunked\r\n".getBytes(StandardCharsets.UTF_8));
             }
@@ -44,43 +48,40 @@ public class ResponseWriter {
             String clHeader = String.format("Content-Length: %d\r\n", bodyLength);
             outputStream.write(clHeader.getBytes(StandardCharsets.UTF_8));
         }
-        
+
         // Add Date header if not present
         if (response.getHeader("date") == null) {
             String dateHeader = String.format("Date: %s\r\n", getCurrentDate());
             outputStream.write(dateHeader.getBytes(StandardCharsets.UTF_8));
         }
-        
+
         // Add Server header
         outputStream.write("Server: Mini-Git/1.0\r\n".getBytes(StandardCharsets.UTF_8));
-        
+
         // Blank line — end of headers
         outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
-        
-        // Write body if present
-        if (response.isChunked() && response.hasBody()) {
-            // Task 3: emit the body as HTTP/1.1 chunks — "<hex-size>\r\n<data>\r\n" per chunk,
-            // terminated by a zero-size chunk. 8 KB chunks keep memory flat and let clients
-            // (e.g. libcurl inside real Git) start processing before the payload completes.
-            byte[] bodyBytes = response.getBody();
-            final int chunkSize = 8192;
-            for (int offset = 0; offset < bodyBytes.length; offset += chunkSize) {
-                int len = Math.min(chunkSize, bodyBytes.length - offset);
-                outputStream.write(String.format("%x\r\n", len).getBytes(StandardCharsets.US_ASCII));
-                outputStream.write(bodyBytes, offset, len);
-                outputStream.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+
+        if (chunked) {
+            // Fixed 64 KB chunks keep memory flat while letting clients (including
+            // libcurl inside real Git) start processing before the payload completes.
+            ChunkedOutputStream chunkedOut = new ChunkedOutputStream(outputStream);
+            Response.BodyWriter writer = response.getBodyWriter();
+            if (writer != null) {
+                writer.writeTo(chunkedOut);
+            } else if (response.getBody() != null) {
+                chunkedOut.write(response.getBody());
             }
-            outputStream.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            chunkedOut.finish();
         } else if (response.hasBody()) {
             outputStream.write(response.getBody());
         }
-        
+
         outputStream.flush();
     }
-    
+
     /**
      * Gets the current date in RFC 1123 format.
-     * 
+     *
      * @return formatted date string
      */
     private static String getCurrentDate() {
@@ -88,10 +89,10 @@ public class ResponseWriter {
                 .withZone(java.time.ZoneOffset.UTC)
                 .format(java.time.Instant.now());
     }
-    
+
     /**
      * Writes a simple error response.
-     * 
+     *
      * @param statusCode the status code
      * @param message the error message
      * @param outputStream the output stream
@@ -101,10 +102,10 @@ public class ResponseWriter {
         Response response = new Response(statusCode, "text/plain", message);
         write(response, outputStream);
     }
-    
+
     /**
      * Writes a 400 Bad Request response.
-     * 
+     *
      * @param message the error message
      * @param outputStream the output stream
      * @throws IOException if writing fails
@@ -112,10 +113,10 @@ public class ResponseWriter {
     public static void writeBadRequest(String message, OutputStream outputStream) throws IOException {
         writeError(Response.BAD_REQUEST, message, outputStream);
     }
-    
+
     /**
      * Writes a 404 Not Found response.
-     * 
+     *
      * @param message the error message
      * @param outputStream the output stream
      * @throws IOException if writing fails
@@ -123,20 +124,20 @@ public class ResponseWriter {
     public static void writeNotFound(String message, OutputStream outputStream) throws IOException {
         writeError(Response.NOT_FOUND, message, outputStream);
     }
-    
+
     /**
      * Writes a 405 Method Not Allowed response.
-     * 
+     *
      * @param outputStream the output stream
      * @throws IOException if writing fails
      */
     public static void writeMethodNotAllowed(OutputStream outputStream) throws IOException {
         writeError(Response.METHOD_NOT_ALLOWED, "Method Not Allowed", outputStream);
     }
-    
+
     /**
      * Writes a 500 Internal Server Error response.
-     * 
+     *
      * @param message the error message
      * @param outputStream the output stream
      * @throws IOException if writing fails

@@ -6,6 +6,7 @@ import minigit.model.GitObject;
 import minigit.model.ObjectType;
 import minigit.server.Request;
 import minigit.server.Response;
+import minigit.util.CountingInputStream;
 import minigit.util.Sha1Hasher;
 
 /**
@@ -44,11 +45,11 @@ public class ObjectHandlers {
         try {
             // Task 2: ingest through the streaming pipeline — the body is spooled and hashed
             // in 64KB chunks instead of being handed over as one monolithic object write.
+            CountingInputStream counted = new CountingInputStream(request.getBodyStream());
             String hash = repository.getObjectStore()
-                    .storeBlobStreaming(new java.io.ByteArrayInputStream(request.getBody()),
-                            10L * 1024 * 1024);
+                    .storeBlobStreaming(counted, 10L * 1024 * 1024);
 
-            repository.getMetrics().recordBytes(request.getBody().length);
+            repository.getMetrics().recordBytes(counted.getCount());
             
             // Return 201 Created with Location header
             return Response.created("/objects/" + hash, "Object stored with hash: " + hash);

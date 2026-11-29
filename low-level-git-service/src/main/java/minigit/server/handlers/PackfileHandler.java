@@ -6,8 +6,11 @@ import minigit.core.Repository;
 import minigit.model.GitObject;
 import minigit.server.Request;
 import minigit.server.Response;
+import minigit.util.CountingInputStream;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -38,22 +41,22 @@ public class PackfileHandler {
         if (!request.hasBody()) {
             return Response.badRequest("Packfile body is required");
         }
+        CountingInputStream counted = new CountingInputStream(request.getBodyStream());
+        StringBuilder hashes = new StringBuilder();
         try {
-            List<GitObject> objects = PackfileParser.readPack(request.getBody());
-            repository.getMetrics().recordPackfileParsed();
-            repository.getMetrics().recordBytes(request.getBody().length);
-
             ObjectStore store = repository.getObjectStore();
-            StringBuilder hashes = new StringBuilder();
-            for (GitObject obj : objects) {
+            PackfileParser.readPack(counted, obj -> {
                 store.store(obj);
                 hashes.append(obj.getHash()).append('\n');
-            }
+            });
+            repository.getMetrics().recordPackfileParsed();
             return Response.ok("text/plain", hashes.toString());
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | IOException e) {
             return Response.badRequest("Invalid packfile: " + e.getMessage());
         } catch (Exception e) {
             return Response.internalServerError("Failed to unpack: " + e.getMessage());
+        } finally {
+            repository.getMetrics().recordBytes(counted.getCount());
         }
     }
 
@@ -68,26 +71,49 @@ public class PackfileHandler {
         }
 
         ObjectStore store = repository.getObjectStore();
-        List<GitObject> objects = new ArrayList<>();
+        List<String> hashes = new ArrayList<>();
         List<String> missing = new ArrayList<>();
         for (String hash : wanted) {
-            GitObject obj = store.retrieve(hash);
-            if (obj == null) {
+            if (store.retrieve(hash) == null) {
                 missing.add(hash);
             } else {
-                objects.add(obj);
+                hashes.add(hash);
             }
         }
         if (!missing.isEmpty()) {
             return Response.notFound("Objects not found: " + String.join(",", missing));
         }
 
-        byte[] pack = PackfileParser.writePack(objects);
-        repository.getMetrics().recordPackfileCreated();
-        repository.getMetrics().recordBytes(pack.length);
+        // Chunked transfer-encoding: retrieve one object at a time while writing, so the
+        // response never holds the whole pack or all object contents in memory.
+        return Response.okChunkedStream("application/x-git-packfile", out -> {
+            long packBytes = PackfileParser.writePack(hashes.size(),
+                    lazyObjects(hashes, store), out);
+            repository.getMetrics().recordPackfileCreated();
+            repository.getMetrics().recordBytes(packBytes);
+        });
+    }
 
-        // Chunked transfer-encoding response (Task 3 / catalog fix).
-        return Response.okChunked("application/x-git-packfile", pack);
+    /** Retrieves object contents on demand, in pack order. */
+    private static Iterable<GitObject> lazyObjects(List<String> hashes, ObjectStore store) {
+        return () -> new Iterator<>() {
+            private final Iterator<String> remaining = hashes.iterator();
+
+            @Override
+            public boolean hasNext() {
+                return remaining.hasNext();
+            }
+
+            @Override
+            public GitObject next() {
+                String hash = remaining.next();
+                GitObject object = store.retrieve(hash);
+                if (object == null) {
+                    throw new IllegalStateException("Object disappeared during pack write: " + hash);
+                }
+                return object;
+            }
+        };
     }
 
     /** Parses repeated {@code hash=} query params from the raw request path. */

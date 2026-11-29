@@ -6,10 +6,14 @@ import minigit.core.Repository;
 import minigit.model.GitObject;
 import minigit.server.Request;
 import minigit.server.Response;
+import minigit.util.CountingInputStream;
 import minigit.util.PktLine;
 import minigit.util.Sha1Hasher;
 
+import java.io.IOException;
+import java.io.PushbackInputStream;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -109,36 +113,30 @@ public class GitProtocolHandler {
             return Response.badRequest("Request body is required");
         }
 
-        byte[] body = request.getBody();
-        PktLine.PktLines decoded = PktLine.decode(body, 0);
-
         Set<String> wants = new LinkedHashSet<>();
         boolean sawDone = false;
-        int pos = 0;
-        while (pos <= body.length - 4 && !sawDone) {
-            String lenHex = new String(body, pos, 4, java.nio.charset.StandardCharsets.US_ASCII);
-            int len;
-            try {
-                len = Integer.parseInt(lenHex, 16);
-            } catch (NumberFormatException e) {
-                break;
+        try {
+            List<String> packetLines = PktLine.decodeUntilDone(request.getBodyStream());
+            for (String line : packetLines) {
+                String payload = line.trim();
+                if (payload.startsWith("want ")) {
+                    wants.add(PktLine.stripCapabilities(payload.substring(5)).split("\\s+")[0]);
+                } else if (payload.equals("done")) {
+                    sawDone = true;
+                }
             }
-            if (len == 0) { // flush between want list and done
-                pos += 4;
-                continue;
+        } catch (IOException e) {
+            return Response.badRequest("Malformed upload-pack request: " + e.getMessage());
+        }
+
+        // The request may be chunked: consume the final zero chunk/trailers so closing
+        // the connection does not discard inbound bytes and reset the response.
+        try {
+            if (request.isChunked() || request.getContentLengthLong() > 0) {
+                drain(request.getBodyStream());
             }
-            if (len < 4 || pos + len > body.length) {
-                break;
-            }
-            String payload = new String(body, pos + 4, len - 4,
-                    java.nio.charset.StandardCharsets.UTF_8).trim();
-            pos += len;
-            if (payload.startsWith("want ")) {
-                wants.add(PktLine.stripCapabilities(payload.substring(5)).split("\\s+")[0]);
-            } else if (payload.equals("done")) {
-                sawDone = true;
-                break;
-            }
+        } catch (IOException e) {
+            return Response.badRequest("Malformed upload-pack request: " + e.getMessage());
         }
 
         if (wants.isEmpty()) {
@@ -149,25 +147,49 @@ public class GitProtocolHandler {
         }
 
         // Expand wants to the full reachable closure so clones receive complete history.
-        List<GitObject> objects = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
         for (String want : wants) {
             collectClosure(want.toLowerCase(), seen);
         }
         ObjectStore store = repository.getObjectStore();
-        for (String hash : seen) {
-            GitObject obj = store.retrieve(hash);
-            if (obj != null) {
-                objects.add(obj);
-            }
-        }
+        Iterable<GitObject> objects = () -> new Iterator<>() {
+            private final Iterator<String> hashes = seen.iterator();
 
-        byte[] pack = PackfileParser.writePack(objects);
-        repository.getMetrics().recordPackfileCreated();
+            @Override
+            public boolean hasNext() {
+                return hashes.hasNext();
+            }
+
+            @Override
+            public GitObject next() {
+                String hash = hashes.next();
+                GitObject object = store.retrieve(hash);
+                if (object == null) {
+                    throw new IllegalStateException("Object disappeared during pack write: " + hash);
+                }
+                return object;
+            }
+        };
 
         // NAK (no common-ack negotiation in this basic implementation) followed by raw pack.
-        byte[] response = PktLine.concat(PktLine.encode("NAK\n"), pack);
-        return binaryResponse("application/x-git-upload-pack-result", response);
+        // Both pieces are produced straight into the chunked encoder: no pack byte[] exists,
+        // and object contents are retrieved one at a time as the pack is written.
+        Response response = Response.okChunkedStream(
+                "application/x-git-upload-pack-result", out -> {
+                    out.write(PktLine.encode("NAK\n"));
+                    long packBytes = PackfileParser.writePack(seen.size(), objects, out);
+                    repository.getMetrics().recordPackfileCreated();
+                    repository.getMetrics().recordBytes(packBytes);
+                });
+        response.setHeader("Cache-Control", "no-cache");
+        return response;
+    }
+
+    private static void drain(java.io.InputStream in) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        while (in.read(buffer) != -1) {
+            // Discard the remainder of the framed request body.
+        }
     }
 
     /** Depth-first walk collecting commit/tree/blob closure into {@code out}. */
@@ -212,41 +234,53 @@ public class GitProtocolHandler {
             return Response.badRequest("Request body is required");
         }
 
-        byte[] body = request.getBody();
-        PktLine.PktLines decoded = PktLine.decode(body, 0);
+        CountingInputStream counted = new CountingInputStream(request.getBodyStream());
+        try {
+            List<String> packetLines = PktLine.decodeUntilFlush(counted);
 
-        List<PushCommand> commands = new ArrayList<>();
-        for (String line : decoded.lines()) {
-            String clean = PktLine.stripCapabilities(line).trim();
-            if (clean.isEmpty() || clean.equals("done")) {
-                continue;
-            }
-            String[] parts = clean.split("\\s+", 3);
-            if (parts.length == 3) {
-                commands.add(new PushCommand(parts[0].toLowerCase(),
-                        parts[1].toLowerCase(), parts[2]));
-            }
-        }
-        if (commands.isEmpty()) {
-            return Response.badRequest("No push commands received");
-        }
-
-        // The packfile follows immediately after the flush-pkt (raw, not pkt-lined).
-        if (decoded.packOffset() > 0 && decoded.packOffset() < body.length) {
-            byte[] packBytes = java.util.Arrays.copyOfRange(body, decoded.packOffset(), body.length);
-            try {
-                List<GitObject> objects = PackfileParser.readPack(packBytes);
-                repository.getMetrics().recordPackfileParsed();
-                ObjectStore store = repository.getObjectStore();
-                for (GitObject obj : objects) {
-                    store.store(obj);
+            List<PushCommand> commands = new ArrayList<>();
+            for (String line : packetLines) {
+                String clean = PktLine.stripCapabilities(line).trim();
+                if (clean.isEmpty() || clean.equals("done")) {
+                    continue;
                 }
-            } catch (IllegalArgumentException e) {
-                return receivePackReport("unpack " + e.getMessage(), List.of());
+                String[] parts = clean.split("\\s+", 3);
+                if (parts.length == 3) {
+                    commands.add(new PushCommand(parts[0].toLowerCase(),
+                            parts[1].toLowerCase(), parts[2]));
+                }
             }
-        }
-        // Delete-only pushes carry no packfile — fall through to command application.
+            if (commands.isEmpty()) {
+                return Response.badRequest("No push commands received");
+            }
 
+            // The packfile follows immediately after the flush-pkt (raw, not pkt-lined).
+            // Peek one byte so delete-only pushes (no pack) work without requiring a length.
+            PushbackInputStream packStream = new PushbackInputStream(counted, 1);
+            int first = packStream.read();
+            if (first != -1) {
+                packStream.unread(first);
+                try {
+                    ObjectStore store = repository.getObjectStore();
+                    PackfileParser.readPack(packStream, store::store);
+                    repository.getMetrics().recordPackfileParsed();
+                } catch (IllegalArgumentException e) {
+                    return receivePackReport("unpack " + e.getMessage(), List.of());
+                } catch (IOException e) {
+                    return receivePackReport("unpack " + e.getMessage(), List.of());
+                }
+            }
+            // Delete-only pushes carry no packfile — fall through to command application.
+
+            return applyCommands(commands);
+        } catch (IOException e) {
+            return Response.badRequest("Malformed receive-pack request: " + e.getMessage());
+        } finally {
+            repository.getMetrics().recordBytes(counted.getCount());
+        }
+    }
+
+    private Response applyCommands(List<PushCommand> commands) {
         // Apply each command atomically via CAS: create (old=0s), fast-forward update, delete.
         List<String> refStatuses = new ArrayList<>();
         for (PushCommand cmd : commands) {
@@ -287,13 +321,6 @@ public class GitProtocolHandler {
 
     private static String pktLine(String payload) {
         return new String(PktLine.encode(payload), java.nio.charset.StandardCharsets.UTF_8);
-    }
-
-    /** Builds an octet-stream response without Content-Length auto-set conflicts. */
-    private static Response binaryResponse(String contentType, byte[] body) {
-        Response r = new Response(Response.OK, contentType, body);
-        r.setHeader("Cache-Control", "no-cache");
-        return r;
     }
 
     private static String queryParam(String path, String name) {

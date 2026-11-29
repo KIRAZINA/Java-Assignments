@@ -1,5 +1,7 @@
 package minigit.server;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -15,6 +17,8 @@ public class Response {
     private final byte[] body;
     /** True when this response must be emitted with chunked transfer-encoding (Task 3). */
     private final boolean chunked;
+    /** Optional streaming body producer; used instead of a monolithic byte array. */
+    private final BodyWriter bodyWriter;
     
     // Common HTTP status codes
     public static final int OK = 200;
@@ -59,6 +63,25 @@ public class Response {
         this.headers = headers != null ? new HashMap<>(headers) : new HashMap<>();
         this.body = body;
         this.chunked = chunked;
+        this.bodyWriter = null;
+    }
+
+    private Response(int statusCode, byte[] body, boolean chunked, BodyWriter bodyWriter) {
+        this.statusCode = statusCode;
+        this.statusText = STATUS_TEXTS.getOrDefault(statusCode, "Unknown");
+        this.headers = new HashMap<>();
+        this.body = body;
+        this.chunked = chunked;
+        this.bodyWriter = bodyWriter;
+    }
+
+    /**
+     * Writes a response body directly to an output stream.
+     * Implementations should use bounded buffers and must not close the stream.
+     */
+    @FunctionalInterface
+    public interface BodyWriter {
+        void writeTo(OutputStream out) throws IOException;
     }
 
     /**
@@ -73,6 +96,25 @@ public class Response {
      */
     public static Response okChunked(String contentType, byte[] body) {
         Response response = new Response(OK, new HashMap<>(), body, true);
+        if (contentType != null) {
+            response.setContentType(contentType);
+        }
+        response.setHeader("Transfer-Encoding", "chunked");
+        return response;
+    }
+
+    /**
+     * Creates a 200 response whose body is produced incrementally with chunked
+     * transfer-encoding. The producer is invoked only when the response is written,
+     * so a large packfile never has to be materialized as a byte array.
+     *
+     * @param contentType the content type
+     * @param writer streaming body producer
+     * @return chunked Response
+     */
+    public static Response okChunkedStream(String contentType, BodyWriter writer) {
+        java.util.Objects.requireNonNull(writer, "writer");
+        Response response = new Response(OK, null, true, writer);
         if (contentType != null) {
             response.setContentType(contentType);
         }
@@ -253,7 +295,12 @@ public class Response {
      * @return true if the response has a body, false otherwise
      */
     public boolean hasBody() {
-        return body != null && body.length > 0;
+        return bodyWriter != null || (body != null && body.length > 0);
+    }
+
+    /** @return streaming body producer, or null for byte-array responses */
+    public BodyWriter getBodyWriter() {
+        return bodyWriter;
     }
     
     /**
