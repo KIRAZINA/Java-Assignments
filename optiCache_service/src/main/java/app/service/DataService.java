@@ -18,6 +18,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -37,7 +38,10 @@ import java.util.concurrent.TimeoutException;
  * fetch lands. The upstream API is invoked exactly once no matter how large the herd.
  * {@link CompletableFuture#orTimeout(long, TimeUnit)} guarantees a hung upstream cannot hold
  * waiters forever: after the deadline the future completes exceptionally for everyone,
- * freeing them to fall back to stale data or error out.</p>
+ * freeing them to fall back to stale data or error out. The timeout is also recorded as one
+ * breaker failure, and the underlying upstream task is cancelled so the worker does not keep
+ * consuming a thread for a result nobody can use. Breaker outcomes are recorded only from
+ * the timed future, which makes a late-arriving success from a cancelled attempt harmless.</p>
  *
  * <h2>2. Circuit breaker (Task 3)</h2>
  * <p>Every admitted upstream call is wrapped by {@link CircuitBreaker}. After
@@ -80,6 +84,14 @@ public class DataService {
      */
     private final ExecutorService refreshExecutor =
             Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("swr-refresh-", 0).factory());
+
+    /**
+     * Upstream calls get their own cancellable task handle. {@link CompletableFuture#orTimeout}
+     * completes the same future it is called on, so the future itself cannot be cancelled after
+     * a timeout; this executor's {@link Future} is the handle that can interrupt the worker.
+     */
+    private final ExecutorService upstreamExecutor =
+            Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("upstream-", 0).factory());
 
     /** Test-friendly minimal wiring: sensible breaker/metrics defaults. */
     public DataService(Cache<String, String> queryCache, ExternalApiClient externalApiClient) {
@@ -125,8 +137,7 @@ public class DataService {
         ThreadLocal<Boolean> createdHere = ThreadLocal.withInitial(() -> Boolean.FALSE);
         CompletableFuture<String> future = inFlight.computeIfAbsent(key, k -> {
             createdHere.set(Boolean.TRUE);
-            return CompletableFuture.supplyAsync(() -> callExternal(k))
-                    .orTimeout(coalesceTimeoutMs, TimeUnit.MILLISECONDS);
+            return startUpstream(k);
         });
         boolean initiator = createdHere.get();
         createdHere.remove(); // we may run on pooled threads — never leak the flag
@@ -154,21 +165,60 @@ public class DataService {
         }
     }
 
-    /** One upstream call, guarded by the circuit breaker and observed by Micrometer. */
-    private String callExternal(String key) {
+    /**
+     * Admits, bounds, and observes one upstream attempt.
+     *
+     * <p>The breaker gate runs before the asynchronous task is submitted, so an OPEN circuit
+     * never consumes a worker. The returned future is the <em>only</em> place where the
+     * breaker is updated: it completes with the caller-visible outcome after the timeout
+     * wrapper, and its completion callback is what records success/failure. The underlying
+     * task is deliberately not allowed to touch the breaker, because after a timeout it may
+     * still finish successfully; that late value must not reset the breaker or close an
+     * OPEN/HALF_OPEN circuit.</p>
+     */
+    private CompletableFuture<String> startUpstream(String key) {
         if (!circuitBreaker.allowRequest()) {
-            throw new CircuitOpenException(
-                    "Circuit breaker is OPEN for downstream API — failing fast for key " + key);
+            return CompletableFuture.failedFuture(new CircuitOpenException(
+                    "Circuit breaker is OPEN for downstream API — failing fast for key " + key));
         }
+
+        CompletableFuture<String> bounded = new CompletableFuture<>();
+        Future<?> upstreamTask = upstreamExecutor.submit(() -> {
+            try {
+                bounded.complete(callExternal(key));
+            } catch (Throwable failure) {
+                bounded.completeExceptionally(failure);
+            }
+        });
+        bounded.orTimeout(coalesceTimeoutMs, TimeUnit.MILLISECONDS);
+
+        // Returning the whenComplete stage means callers do not observe the outcome until the
+        // breaker transition is visible. It also runs exactly once per admitted attempt.
+        return bounded.whenComplete(
+                (value, failure) -> recordOutcome(key, upstreamTask, failure));
+    }
+
+    private void recordOutcome(String key, Future<?> upstreamTask, Throwable failure) {
+        if (failure == null) {
+            circuitBreaker.onSuccess();
+            return;
+        }
+
+        if (rootCause(failure) instanceof TimeoutException) {
+            boolean cancelled = upstreamTask.cancel(true);
+            LOGGER.warn("Upstream timed out for key '{}' after {} ms; cancelled in-flight task: {}",
+                    key, coalesceTimeoutMs, cancelled);
+        }
+        circuitBreaker.onFailure();
+    }
+
+    /** Raw synchronous client invocation with latency observation; no breaker bookkeeping. */
+    private String callExternal(String key) {
         Timer.Sample sample = metrics.startExternalCall();
         try {
-            String value = externalApiClient.fetchData(key);
-            circuitBreaker.onSuccess();
+            return externalApiClient.fetchData(key);
+        } finally {
             metrics.recordExternalCall(sample);
-            return value;
-        } catch (RuntimeException e) {
-            circuitBreaker.onFailure();
-            throw e;
         }
     }
 
@@ -207,7 +257,7 @@ public class DataService {
     private void scheduleBackgroundRefresh(String key) {
         refreshExecutor.submit(() -> {
             try {
-                String refreshed = callExternal(key);
+                String refreshed = startUpstream(key).join();
                 queryCache.put(key, refreshed);
                 LOGGER.debug("Background refresh completed for key '{}'", key);
             } catch (Exception e) {
@@ -232,8 +282,9 @@ public class DataService {
     }
 
     @PreDestroy
-    void shutdownRefreshPool() {
-        refreshExecutor.shutdown();
+    void shutdownExecutors() {
+        refreshExecutor.shutdownNow();
+        upstreamExecutor.shutdownNow();
     }
 
     private String normalize(String query) {

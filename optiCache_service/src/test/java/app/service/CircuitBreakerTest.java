@@ -201,11 +201,15 @@ class CircuitBreakerTest {
         long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
         assertTrue(elapsedMillis < 2_000,
                 "waiters were blocked " + elapsedMillis + "ms — timeout did not fire");
+        assertEquals(1, breaker.getConsecutiveFailures(),
+                "coalesced callers must record exactly one timeout failure");
 
         // Root cause of the surfaced failure is the CompletableFuture timeout itself.
         var thrown = assertThrows(DataService.UpstreamUnavailableException.class,
                 () -> service.fetchData("hung-again"));
         assertInstanceOf(TimeoutException.class, unwrapToTimeout(thrown));
+        assertEquals(2, breaker.getConsecutiveFailures(),
+                "a subsequent timeout must increment the breaker failure count");
     }
 
     private static Throwable unwrapToTimeout(Throwable t) {

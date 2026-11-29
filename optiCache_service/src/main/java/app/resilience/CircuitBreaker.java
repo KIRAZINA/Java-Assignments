@@ -149,6 +149,14 @@ public class CircuitBreaker {
         return state.get();
     }
 
+    /**
+     * @return consecutive failures recorded while CLOSED; reset to zero on success or when
+     *         the breaker trips OPEN (useful for diagnostics and timeout-regression tests)
+     */
+    public int getConsecutiveFailures() {
+        return consecutiveFailures.get();
+    }
+
     /** Gauge-friendly ordinal: 0=CLOSED, 1=OPEN, 2=HALF_OPEN. */
     public int getStateOrdinal() {
         return state.get().ordinal();

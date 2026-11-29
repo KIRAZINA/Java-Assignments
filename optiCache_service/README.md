@@ -10,6 +10,7 @@ and a circuit breaker.
 - Request coalescing: concurrent misses for the same key share one upstream call
 - Stale-while-revalidate fallback when an upstream call fails
 - Circuit breaker that fails fast after repeated upstream failures
+- Timeout failures counted by the breaker, with cancellation of the underlying upstream task
 - Cache metrics exposed through Actuator/Micrometer
 - Central HTTP error contract for invalid input, upstream outages, and internal failures
 
@@ -45,6 +46,24 @@ and a circuit breaker.
 Successful responses keep the existing contract: HTTP `200` with the `DataResponse`
 body and `X-Cache-Status: HIT | MISS | COALESCED | STALE`. A stale-while-revalidate
 serve is still HTTP `200`; an upstream outage must not turn it into an error.
+
+## Timeout and Cancellation Flow
+
+Each admitted miss runs its upstream call on a cancellable virtual-thread task and wraps the
+caller-visible future with `orTimeout(cache.coalesceTimeoutMs)`:
+
+1. The circuit-breaker gate runs before the task is submitted, so an OPEN breaker consumes no
+   worker.
+2. If the upstream finishes first, the bounded future records one `onSuccess()`.
+3. If the deadline wins, the bounded future records one `onFailure()`; the breaker sees the
+   timeout as a failure even when the client never throws, and the underlying task is cancelled
+   with `Future.cancel(true)`.
+4. The timed future is the only path that updates the breaker. A client that ignores cancellation
+   and eventually returns a successful value cannot call `onSuccess()`, so it cannot reset a
+   failure count or close an OPEN/HALF_OPEN circuit.
+
+Coalesced callers share the same bounded future, so a timed-out herd records one failure, not
+one per waiter. Stale-while-revalidate background refreshes use the same bounded flow.
 
 ## Error Contract
 
@@ -95,11 +114,12 @@ Run all tests with:
 mvn clean test
 ```
 
-**38 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
+**42 tests pass, with 0 failures, 0 errors, and 0 skipped.** The suite covers cache
 behavior, coalescing, circuit-breaker transitions, stale-while-revalidate, Actuator
 metrics, the existing `X-Cache-Status` contract, circuit-open propagation without stale
-data, direct upstream timeout mapping, and the global MockMvc error mappings for
-400/503/500 responses and the `Retry-After` header.
+data, direct upstream timeout mapping, timeout failure registration, late-success rejection,
+upstream cancellation, consecutive timeout transitions, and the global MockMvc error mappings
+for 400/503/500 responses and the `Retry-After` header.
 
 ## Notes
 
