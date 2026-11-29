@@ -11,7 +11,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 
 ## Project Status
 
-### ✅ Working (119/119 tests):
+### ✅ Working (128/128 tests):
 - PathUtils: path management
 - Sha1Hasher: SHA-1 hashing
 - ObjectStore: content-addressed object storage
@@ -22,6 +22,7 @@ Minimal Git-like version control system accessible via HTTP. Implemented without
 - WALParserTest: tail truncation, NUL padding, fatal middle corruption, valid-prefix preservation
 - RepositoryConcurrencyTest: parallel transactions, GC writer priority, exclusive sweep, bounded wait, lock release
 - PackfileStreamingTest: large pack streaming, chunked HTTP requests/responses, SHA-1 trailer verification
+- GitProtocolErrorTest: pkt-line ERR framing, sanitized diagnostics, 400/404/415 boundaries, native Git error display
 
 ## Quick Start
 
@@ -81,6 +82,26 @@ consumed but before the caller applies ref updates.
   `ResponseWriter` emits chunks of at most 64 KB and always terminates the response with the zero
   chunk; no `Content-Length` is sent for these responses.
 - **Buffers:** zlib inflation/deflation, pack copying, and body copying share a 64 KB limit.
+
+## Smart-Protocol Errors and HTTP Status Boundaries
+
+Smart HTTP clients treat a failed status in the middle of negotiation poorly. The server therefore
+separates failures that happen **before** a protocol exchange from failures that happen **during**
+one:
+
+- **HTTP 400** — malformed or missing negotiation data (bad pkt-lines, no `want`/`done`, invalid
+  push command).
+- **HTTP 404** — the repository has not been initialized.
+- **HTTP 415** — the request declares an explicitly unsupported `Content-Type`.
+- **HTTP 200 + protocol payload** — after a valid negotiation, execution failures such as a
+  missing object, corrupt commit/tree, lock timeout, or transaction abort are returned as a
+  pkt-line `ERR <message>` packet. A corrupt pushed pack yields the standard
+  `unpack failed: <message>` status report instead.
+
+`PktLine.error(...)` builds the ERR frame. `PktLine.sanitizeErrorMessage(...)` flattens the reason
+to one line, removes stack-trace frames and leading Java exception class names, strips control
+characters, and caps the text at 512 characters. Native Git displays it as
+`fatal: remote error: <message>`, while internal class names and stack frames never reach the wire.
 
 ## Transactions, WAL, and Checkpoints
 

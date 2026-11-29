@@ -55,6 +55,70 @@ public final class PktLine {
         return "0000".getBytes(StandardCharsets.US_ASCII);
     }
 
+    /** Longest diagnostic text carried inside one ERR pkt-line. */
+    public static final int MAX_ERROR_MESSAGE_LENGTH = 512;
+
+    /**
+     * Builds the Git smart-protocol error packet: {@code ERR <message>\n}.
+     *
+     * <p>Git clients turn this packet into {@code fatal: remote error: <message>}.
+     * Messages are flattened to one printable line and capped so a stack trace or an
+     * oversized internal detail cannot break the pkt-line framing or leak internals.</p>
+     *
+     * @param message human-readable failure reason (may be null)
+     * @return encoded ERR pkt-line
+     */
+    public static byte[] error(String message) {
+        return encode("ERR " + sanitizeErrorMessage(message) + "\n");
+    }
+
+    /**
+     * Sanitizes a server-side diagnostic for display by a native Git client.
+     *
+     * <p>The result is a single line with no NUL/control characters, no leading Java
+     * exception class name, and no stack-trace frames. Actionable causes such as lock
+     * timeouts or corrupt payloads survive; raw internals do not.</p>
+     *
+     * @param message raw exception message or diagnostic
+     * @return safe, non-empty single-line message
+     */
+    public static String sanitizeErrorMessage(String message) {
+        if (message == null || message.isBlank()) {
+            return "internal protocol error";
+        }
+
+        StringBuilder useful = new StringBuilder();
+        for (String line : message.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("at ") || trimmed.startsWith("... ")) {
+                continue; // stack-trace frame
+            }
+            if (useful.length() > 0) {
+                useful.append(' ');
+            }
+            useful.append(trimmed);
+        }
+
+        String clean = useful.toString()
+                .replaceAll("\\p{Cntrl}", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        // Throwable.toString() often starts with a fully-qualified class name.
+        clean = clean.replaceFirst(
+                "^(?:[A-Za-z_$][\\w$]*\\.)*[A-Za-z_$][\\w$]*(?:Exception|Error):\\s*",
+                "");
+        if (clean.regionMatches(true, 0, "ERR ", 0, 4)) {
+            clean = clean.substring(4).trim();
+        }
+        if (clean.isEmpty()) {
+            return "internal protocol error";
+        }
+        if (clean.length() > MAX_ERROR_MESSAGE_LENGTH) {
+            clean = clean.substring(0, MAX_ERROR_MESSAGE_LENGTH - 3) + "...";
+        }
+        return clean;
+    }
+
     // ==================== Decoding ====================
 
     /**

@@ -1,8 +1,12 @@
 package minigit.server.handlers;
 
+import minigit.core.HashCollisionException;
 import minigit.core.ObjectStore;
 import minigit.core.PackfileParser;
 import minigit.core.Repository;
+import minigit.core.RepositoryLockTimeoutException;
+import minigit.core.WALCorruptedException;
+import minigit.core.WALStorageException;
 import minigit.model.GitObject;
 import minigit.server.Request;
 import minigit.server.Response;
@@ -10,12 +14,16 @@ import minigit.util.CountingInputStream;
 import minigit.util.PktLine;
 import minigit.util.Sha1Hasher;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.PushbackInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -41,6 +49,9 @@ import java.util.Set;
 public class GitProtocolHandler {
 
     private static final String ZERO_HASH = "0000000000000000000000000000000000000000";
+    private static final String UPLOAD_REQUEST_TYPE = "application/x-git-upload-pack-request";
+    private static final String RECEIVE_REQUEST_TYPE = "application/x-git-receive-pack-request";
+    private static final String OCTET_STREAM = "application/octet-stream";
 
     private final Repository repository;
 
@@ -61,6 +72,9 @@ public class GitProtocolHandler {
         if (!service.equals("git-upload-pack") && !service.equals("git-receive-pack")) {
             return Response.badRequest("Unknown service: " + service);
         }
+        if (!repository.isRepository()) {
+            return Response.notFound("Repository not initialized");
+        }
 
         StringBuilder body = new StringBuilder();
         body.append(pktLine("# service=" + service + "\n"));
@@ -71,24 +85,28 @@ public class GitProtocolHandler {
         // to continue because they cannot learn what the server supports).
         boolean firstRef = true;
 
-        for (minigit.model.Ref ref : repository.getRefManager().listRefs()) {
-            String target;
-            if (ref.isDirect()) {
-                target = ref.getTarget();
-            } else {
-                String resolved = repository.getRefManager().resolveRef(ref);
-                if (resolved == null) {
-                    continue; // unborn branch (e.g. fresh HEAD -> refs/heads/main)
+        try {
+            for (minigit.model.Ref ref : repository.getRefManager().listRefs()) {
+                String target;
+                if (ref.isDirect()) {
+                    target = ref.getTarget();
+                } else {
+                    String resolved = repository.getRefManager().resolveRef(ref);
+                    if (resolved == null) {
+                        continue; // unborn branch (e.g. fresh HEAD -> refs/heads/main)
+                    }
+                    target = resolved;
                 }
-                target = resolved;
+                String fullName = "HEAD".equals(ref.getName()) ? "HEAD" : "refs/" + ref.getName();
+                String line = target + " " + fullName;
+                if (firstRef) {
+                    line += "\0report-status delete-refs";
+                    firstRef = false;
+                }
+                body.append(pktLine(line + "\n"));
             }
-            String fullName = "HEAD".equals(ref.getName()) ? "HEAD" : "refs/" + ref.getName();
-            String line = target + " " + fullName;
-            if (firstRef) {
-                line += "\0report-status delete-refs";
-                firstRef = false;
-            }
-            body.append(pktLine(line + "\n"));
+        } catch (RuntimeException e) {
+            return Response.internalServerError("Repository unavailable: " + describeError(e));
         }
 
         if (firstRef) {
@@ -107,8 +125,20 @@ public class GitProtocolHandler {
 
     /**
      * Handles POST /git-upload-pack — serves a pack of all objects reachable from the wants.
+     *
+     * <p>Malformed negotiation is a pre-protocol HTTP 400. Once the client has supplied a
+     * valid want/done list, failures are reported inside a 200 response as an {@code ERR}
+     * pkt-line so native Git can print {@code fatal: remote error: ...} instead of failing
+     * on an HTTP status it does not understand.</p>
      */
     public Response handleUploadPack(Request request) {
+        if (!repository.isRepository()) {
+            return Response.notFound("Repository not initialized");
+        }
+        Response mediaTypeError = requireContentType(request, UPLOAD_REQUEST_TYPE);
+        if (mediaTypeError != null) {
+            return mediaTypeError;
+        }
         if (!request.hasBody()) {
             return Response.badRequest("Request body is required");
         }
@@ -120,13 +150,20 @@ public class GitProtocolHandler {
             for (String line : packetLines) {
                 String payload = line.trim();
                 if (payload.startsWith("want ")) {
-                    wants.add(PktLine.stripCapabilities(payload.substring(5)).split("\\s+")[0]);
+                    String hash = PktLine.stripCapabilities(payload.substring(5))
+                            .split("\\s+")[0];
+                    if (!Sha1Hasher.isValidHash(hash)) {
+                        return Response.badRequest("Invalid want hash: "
+                                + PktLine.sanitizeErrorMessage(hash));
+                    }
+                    wants.add(hash.toLowerCase(Locale.ROOT));
                 } else if (payload.equals("done")) {
                     sawDone = true;
                 }
             }
         } catch (IOException e) {
-            return Response.badRequest("Malformed upload-pack request: " + e.getMessage());
+            return Response.badRequest("Malformed upload-pack request: "
+                    + PktLine.sanitizeErrorMessage(e.getMessage()));
         }
 
         // The request may be chunked: consume the final zero chunk/trailers so closing
@@ -136,7 +173,8 @@ public class GitProtocolHandler {
                 drain(request.getBodyStream());
             }
         } catch (IOException e) {
-            return Response.badRequest("Malformed upload-pack request: " + e.getMessage());
+            return Response.badRequest("Malformed upload-pack request: "
+                    + PktLine.sanitizeErrorMessage(e.getMessage()));
         }
 
         if (wants.isEmpty()) {
@@ -146,43 +184,64 @@ public class GitProtocolHandler {
             return Response.badRequest("Client never sent done");
         }
 
-        // Expand wants to the full reachable closure so clones receive complete history.
-        Set<String> seen = new LinkedHashSet<>();
-        for (String want : wants) {
-            collectClosure(want.toLowerCase(), seen);
-        }
-        ObjectStore store = repository.getObjectStore();
-        Iterable<GitObject> objects = () -> new Iterator<>() {
-            private final Iterator<String> hashes = seen.iterator();
-
-            @Override
-            public boolean hasNext() {
-                return hashes.hasNext();
+        try {
+            // Expand wants to the full reachable closure so clones receive complete history.
+            Set<String> seen = new LinkedHashSet<>();
+            for (String want : wants) {
+                collectClosure(want, seen);
             }
+            ObjectStore store = repository.getObjectStore();
 
-            @Override
-            public GitObject next() {
-                String hash = hashes.next();
-                GitObject object = store.retrieve(hash);
-                if (object == null) {
-                    throw new IllegalStateException("Object disappeared during pack write: " + hash);
+            // Fail before committing the 200 response if the closure references an object
+            // that is not present. This converts missing/corrupt data into an ERR pkt-line
+            // instead of a truncated PACK stream the client cannot diagnose.
+            for (String hash : seen) {
+                if (store.retrieve(hash) == null) {
+                    throw new IllegalStateException("missing object " + hash);
                 }
-                return object;
             }
-        };
 
-        // NAK (no common-ack negotiation in this basic implementation) followed by raw pack.
-        // Both pieces are produced straight into the chunked encoder: no pack byte[] exists,
-        // and object contents are retrieved one at a time as the pack is written.
-        Response response = Response.okChunkedStream(
-                "application/x-git-upload-pack-result", out -> {
-                    out.write(PktLine.encode("NAK\n"));
-                    long packBytes = PackfileParser.writePack(seen.size(), objects, out);
-                    repository.getMetrics().recordPackfileCreated();
-                    repository.getMetrics().recordBytes(packBytes);
-                });
-        response.setHeader("Cache-Control", "no-cache");
-        return response;
+            Iterable<GitObject> objects = () -> new Iterator<>() {
+                private final Iterator<String> hashes = seen.iterator();
+
+                @Override
+                public boolean hasNext() {
+                    return hashes.hasNext();
+                }
+
+                @Override
+                public GitObject next() {
+                    String hash = hashes.next();
+                    GitObject object = store.retrieve(hash);
+                    if (object == null) {
+                        throw new IllegalStateException("object disappeared during pack write: "
+                                + hash);
+                    }
+                    return object;
+                }
+            };
+
+            // NAK (no common-ack negotiation in this basic implementation) followed by raw
+            // pack. Both pieces stream straight into the chunked encoder: no pack byte[]
+            // exists, and object contents are retrieved one at a time as the pack is written.
+            Response response = Response.okChunkedStream(
+                    "application/x-git-upload-pack-result", out -> {
+                        try {
+                            out.write(PktLine.encode("NAK\n"));
+                            long packBytes = PackfileParser.writePack(seen.size(), objects, out);
+                            repository.getMetrics().recordPackfileCreated();
+                            repository.getMetrics().recordBytes(packBytes);
+                        } catch (IOException | RuntimeException e) {
+                            // Headers are already committed. Git clients recognize an ERR
+                            // pkt-line in the result stream and surface the sanitized reason.
+                            out.write(PktLine.error("upload-pack failed: " + describeError(e)));
+                        }
+                    });
+            response.setHeader("Cache-Control", "no-cache");
+            return response;
+        } catch (RuntimeException e) {
+            return protocolError("git-upload-pack", "upload-pack failed", e);
+        }
     }
 
     private static void drain(java.io.InputStream in) throws IOException {
@@ -199,7 +258,7 @@ public class GitProtocolHandler {
         }
         GitObject obj = repository.getObjectStore().retrieve(hash);
         if (obj == null) {
-            return; // shallow/partial data — serve what we have
+            return; // retained in out; the upload-pack preflight reports the missing object
         }
         switch (obj.getType()) {
             case COMMIT -> {
@@ -228,8 +287,19 @@ public class GitProtocolHandler {
 
     /**
      * Handles POST /git-receive-pack — ingest pushed objects and CAS-update refs.
+     *
+     * <p>Push command framing errors are HTTP 400. A well-framed command list whose pack
+     * is corrupt receives the standard {@code unpack <status>} report with HTTP 200; an
+     * unexpected execution failure is reported as an {@code ERR} pkt-line with HTTP 200.</p>
      */
     public Response handleReceivePack(Request request) {
+        if (!repository.isRepository()) {
+            return Response.notFound("Repository not initialized");
+        }
+        Response mediaTypeError = requireContentType(request, RECEIVE_REQUEST_TYPE);
+        if (mediaTypeError != null) {
+            return mediaTypeError;
+        }
         if (!request.hasBody()) {
             return Response.badRequest("Request body is required");
         }
@@ -245,10 +315,20 @@ public class GitProtocolHandler {
                     continue;
                 }
                 String[] parts = clean.split("\\s+", 3);
-                if (parts.length == 3) {
-                    commands.add(new PushCommand(parts[0].toLowerCase(),
-                            parts[1].toLowerCase(), parts[2]));
+                if (parts.length != 3) {
+                    return Response.badRequest("Malformed push command");
                 }
+                String oldHash = parts[0].toLowerCase(Locale.ROOT);
+                String newHash = parts[1].toLowerCase(Locale.ROOT);
+                String refName = parts[2].trim();
+                if (!Sha1Hasher.isValidHash(oldHash) || !Sha1Hasher.isValidHash(newHash)) {
+                    return Response.badRequest("Malformed push command: invalid object id");
+                }
+                if (refName.isEmpty() || refName.chars().anyMatch(Character::isWhitespace)
+                        || refName.indexOf('\0') >= 0) {
+                    return Response.badRequest("Malformed push command: invalid ref name");
+                }
+                commands.add(new PushCommand(oldHash, newHash, refName));
             }
             if (commands.isEmpty()) {
                 return Response.badRequest("No push commands received");
@@ -264,17 +344,18 @@ public class GitProtocolHandler {
                     ObjectStore store = repository.getObjectStore();
                     PackfileParser.readPack(packStream, store::store);
                     repository.getMetrics().recordPackfileParsed();
-                } catch (IllegalArgumentException e) {
-                    return receivePackReport("unpack " + e.getMessage(), List.of());
-                } catch (IOException e) {
-                    return receivePackReport("unpack " + e.getMessage(), List.of());
+                } catch (IllegalArgumentException | IOException e) {
+                    return receivePackReport("unpack failed: " + describeError(e), List.of());
                 }
             }
             // Delete-only pushes carry no packfile — fall through to command application.
 
             return applyCommands(commands);
         } catch (IOException e) {
-            return Response.badRequest("Malformed receive-pack request: " + e.getMessage());
+            return Response.badRequest("Malformed receive-pack request: "
+                    + PktLine.sanitizeErrorMessage(e.getMessage()));
+        } catch (RuntimeException e) {
+            return protocolError("git-receive-pack", "receive-pack failed", e);
         } finally {
             repository.getMetrics().recordBytes(counted.getCount());
         }
@@ -288,18 +369,18 @@ public class GitProtocolHandler {
                 boolean ok;
                 if (ZERO_HASH.equals(cmd.newHash())) {
                     ok = repository.getRefManager().deleteRef(cmd.refName());
-                    refStatuses.add(ok ? "ok " + cmd.refName() + "\n"
-                            : "ng " + cmd.refName() + " delete failed\n");
+                    refStatuses.add(ok ? "ok " + cmd.refName()
+                            : "ng " + cmd.refName() + " delete failed");
                 } else {
                     String expectedOld = ZERO_HASH.equals(cmd.oldHash())
                             ? null : cmd.oldHash(); // null => require absence
                     ok = repository.getRefManager()
                             .updateRefIfCurrent(cmd.refName(), expectedOld, cmd.newHash());
-                    refStatuses.add(ok ? "ok " + cmd.refName() + "\n"
-                            : "ng " + cmd.refName() + " non-fast-forward or stale ref\n");
+                    refStatuses.add(ok ? "ok " + cmd.refName()
+                            : "ng " + cmd.refName() + " non-fast-forward or stale ref");
                 }
             } catch (RuntimeException e) {
-                refStatuses.add("ng " + cmd.refName() + " " + e.getMessage() + "\n");
+                refStatuses.add("ng " + cmd.refName() + " " + describeError(e));
             }
         }
         return receivePackReport("unpack ok", refStatuses);
@@ -307,20 +388,79 @@ public class GitProtocolHandler {
 
     /** Assembles the pkt-line status report git clients expect after a push. */
     private Response receivePackReport(String unpackStatus, List<String> refStatuses) {
-        StringBuilder report = new StringBuilder();
-        report.append(pktLine(unpackStatus + "\n"));
-        for (String s : refStatuses) {
-            report.append(pktLine(s));
+        ByteArrayOutputStream report = new ByteArrayOutputStream();
+        report.writeBytes(PktLine.encode(PktLine.sanitizeErrorMessage(unpackStatus) + "\n"));
+        for (String status : refStatuses) {
+            report.writeBytes(PktLine.encode(PktLine.sanitizeErrorMessage(status) + "\n"));
         }
-        report.append("0000");
+        report.writeBytes(new byte[] {'0', '0', '0', '0'});
 
-        Response response = Response.ok("application/x-git-receive-pack-result", report.toString());
+        Response response = Response.ok(
+                "application/x-git-receive-pack-result", report.toByteArray());
         response.setHeader("Cache-Control", "no-cache");
         return response;
     }
 
+    /**
+     * Builds a 200 protocol-result response containing one {@code ERR} pkt-line.
+     * The HTTP status deliberately stays 200: Git error parsers only inspect the
+     * content of a successful smart-protocol response for {@code ERR} packets.
+     */
+    private Response protocolError(String service, String action, Throwable error) {
+        byte[] body = PktLine.error(action + ": " + describeError(error));
+        Response response = Response.ok("application/x-" + service + "-result", body);
+        response.setHeader("Cache-Control", "no-cache");
+        return response;
+    }
+
+    /**
+     * Rejects an explicitly wrong smart-protocol request media type. Missing and generic
+     * octet-stream content types remain accepted for compatibility with simple clients
+     * and the existing test harness; a declared text type is a pre-negotiation 415.
+     */
+    private static Response requireContentType(Request request, String expected) {
+        String header = request.getHeader("content-type");
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        String mediaType = header.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+        if (mediaType.equals(expected) || mediaType.equals(OCTET_STREAM)) {
+            return null;
+        }
+        return Response.unsupportedMediaType(
+                "Unsupported Content-Type for " + request.getPath() + "; expected " + expected);
+    }
+
+    /**
+     * Turns an internal failure into a short client-facing reason. Known repository
+     * failures get stable wording; all other messages are flattened and capped by
+     * {@link PktLine#sanitizeErrorMessage(String)} so no stack trace reaches the wire.
+     */
+    private static String describeError(Throwable error) {
+        if (error == null) {
+            return "internal protocol error";
+        }
+        if (error instanceof RepositoryLockTimeoutException) {
+            return "repository busy: lock timeout";
+        }
+        if (error instanceof WALCorruptedException) {
+            return "transaction aborted: repository transaction log is corrupt";
+        }
+        if (error instanceof WALStorageException) {
+            return "transaction aborted: repository storage failure";
+        }
+        if (error instanceof HashCollisionException) {
+            return "object hash collision: " + PktLine.sanitizeErrorMessage(error.getMessage());
+        }
+        String message = error.getMessage();
+        if ((message == null || message.isBlank()) && error.getCause() != null) {
+            message = error.getCause().getMessage();
+        }
+        return PktLine.sanitizeErrorMessage(message);
+    }
+
     private static String pktLine(String payload) {
-        return new String(PktLine.encode(payload), java.nio.charset.StandardCharsets.UTF_8);
+        return new String(PktLine.encode(payload), StandardCharsets.UTF_8);
     }
 
     private static String queryParam(String path, String name) {

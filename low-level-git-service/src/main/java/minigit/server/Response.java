@@ -28,6 +28,7 @@ public class Response {
     public static final int NOT_FOUND = 404;
     public static final int METHOD_NOT_ALLOWED = 405;
     public static final int CONFLICT = 409;
+    public static final int UNSUPPORTED_MEDIA_TYPE = 415;
     public static final int INTERNAL_SERVER_ERROR = 500;
     
     // Status text mappings
@@ -40,6 +41,7 @@ public class Response {
         STATUS_TEXTS.put(NOT_FOUND, "Not Found");
         STATUS_TEXTS.put(METHOD_NOT_ALLOWED, "Method Not Allowed");
         STATUS_TEXTS.put(CONFLICT, "Conflict");
+        STATUS_TEXTS.put(UNSUPPORTED_MEDIA_TYPE, "Unsupported Media Type");
         STATUS_TEXTS.put(INTERNAL_SERVER_ERROR, "Internal Server Error");
     }
     
@@ -409,6 +411,17 @@ public class Response {
         return new Response(CONFLICT, "text/plain", body);
     }
     
+    /**
+     * Creates a 415 Unsupported Media Type response.
+     * Used when a protocol endpoint receives an explicitly unsupported Content-Type.
+     *
+     * @param body the error message
+     * @return Response object
+     */
+    public static Response unsupportedMediaType(String body) {
+        return new Response(UNSUPPORTED_MEDIA_TYPE, "text/plain", body);
+    }
+
     /**
      * Creates a 500 Internal Server Error response.
      * 
