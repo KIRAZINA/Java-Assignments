@@ -13,15 +13,18 @@ import com.google.gson.reflect.TypeToken;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonWriter;
 
-import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.IOException;
-import java.io.Reader;
 import java.io.Writer;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -37,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.logging.Logger;
@@ -64,6 +68,9 @@ import java.util.stream.Collectors;
  *   <li><b>Observability</b> &mdash; {@link StoreMetrics} counters plus slow-operation WARNING logs.</li>
  *   <li><b>Type-safe persistence</b> &mdash; Gson with a custom {@link EntryTypeAdapterFactory}
  *       and mandatory {@code TypeToken}s for complex generic values (e.g. {@code List<User>}).</li>
+ *   <li><b>Durable WAL</b> &mdash; an append-only, fsynced {@link StoreWAL} records complete
+ *       post-mutation version lists so conflicts, vector clocks, versions, and TTLs replay
+ *       exactly after a crash; it is truncated only after an atomic snapshot succeeds.</li>
  * </ul>
  *
  * <h2>Concurrency model</h2>
@@ -76,7 +83,7 @@ import java.util.stream.Collectors;
  * @param <K> the type of keys maintained by this store
  * @param <V> the type of mapped values
  * @author Java Assignments Team
- * @version 4.0
+ * @version 4.1
  */
 public class InMemoryKeyValueStore<K, V> {
 
@@ -104,6 +111,21 @@ public class InMemoryKeyValueStore<K, V> {
 
     /** Memory policy collaborator. */
     private final MemoryManager<K, V> memoryManager;
+
+    /** Serializes WAL appends with snapshot writes and WAL truncation. */
+    private final Object persistenceLock = new Object();
+
+    /** Monotonic logical sequence assigned to every acknowledged mutation. */
+    private final AtomicLong walSequence = new AtomicLong();
+
+    /** Durable append-only log, or {@code null} when WAL durability is disabled. */
+    private volatile StoreWAL wal;
+
+    /** Absolute WAL path, or {@code null} when disabled. */
+    private volatile Path walPath;
+
+    /** Prevents recovery from recursively logging the records it is applying. */
+    private volatile boolean replayingWAL;
 
     /** Operation metrics. */
     private final StoreMetrics metrics = new StoreMetrics();
@@ -137,6 +159,17 @@ public class InMemoryKeyValueStore<K, V> {
     /** Default store: 100&nbsp;MB soft limit, strong references, 60&nbsp;s cleaner. */
     public InMemoryKeyValueStore() {
         this(DEFAULT_CLEANER_INTERVAL_SECONDS);
+    }
+
+    /**
+     * Creates a default store and immediately opens (and replays) a WAL at {@code walPath}.
+     *
+     * @param walPath durable append-only log path
+     * @throws StorePersistenceException if the WAL cannot be opened, read, or replayed
+     */
+    public InMemoryKeyValueStore(String walPath) throws StorePersistenceException {
+        this();
+        enableWAL(walPath);
     }
 
     /** Store with a custom cleaner interval; default memory policy. */
@@ -305,6 +338,7 @@ public class InMemoryKeyValueStore<K, V> {
 
             final V[] previous = (V[]) new Object[1];
             final boolean[] applied = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 Entry<V> currentLatest = versions == null || versions.isEmpty() ? null : latest(versions);
                 Entry<V> e = new Entry<>(value, expiresAt,
@@ -314,6 +348,7 @@ public class InMemoryKeyValueStore<K, V> {
                 final boolean[] conflicted = {false};
                 List<Entry<V>> merged = mergeWrite(versions, e, applied, conflicted);
                 if (applied[0]) {
+                    walSeq[0] = nextWalSequence();
                     previous[0] = currentLatest == null ? null : currentLatest.getValue();
                     if (conflicted[0]) {
                         metrics.incrementConflicts();
@@ -328,6 +363,7 @@ public class InMemoryKeyValueStore<K, V> {
             if (applied[0]) {
                 memoryManager.registerInsert(key, value, now);
                 memoryManager.enforceLimit(this::removeKeyForEviction);
+                logWalState(key, StoreWAL.Operation.PUT, walSeq[0]);
             }
             return previous[0];
         } finally {
@@ -411,7 +447,17 @@ public class InMemoryKeyValueStore<K, V> {
     public boolean remove(K key) {
         long start = System.nanoTime();
         try {
-            List<Entry<V>> versions = store.remove(key);
+            final List<Entry<V>>[] removed = (List<Entry<V>>[]) new List[1];
+            final long[] walSeq = {0L};
+            store.compute(key, (k, versions) -> {
+                if (versions == null) {
+                    return null;
+                }
+                removed[0] = versions;
+                walSeq[0] = nextWalSequence();
+                return null;
+            });
+            List<Entry<V>> versions = removed[0];
             if (versions == null || versions.isEmpty()) {
                 return false;
             }
@@ -420,6 +466,7 @@ public class InMemoryKeyValueStore<K, V> {
                 metrics.incrementDeletes();
             }
             memoryManager.unregister(key);
+            logWalState(key, StoreWAL.Operation.DELETE, walSeq[0]);
             return hadValid;
         } finally {
             logSlowIfNeeded(System.nanoTime() - start, "remove", key);
@@ -458,6 +505,7 @@ public class InMemoryKeyValueStore<K, V> {
             final Long expiresAt = defaultTTLSeconds > 0
                     ? now + TimeUnit.SECONDS.toMillis(defaultTTLSeconds) : null;
             final boolean[] ok = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty()) {
                     return null; // nothing to compare against -> version mismatch
@@ -467,6 +515,7 @@ public class InMemoryKeyValueStore<K, V> {
                     return versions; // version drift -> reject
                 }
                 ok[0] = true;
+                walSeq[0] = nextWalSequence();
                 Entry<V> e = new Entry<>(value, expiresAt, expectedVersion + 1, now,
                         nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 metrics.incrementPuts();
@@ -475,6 +524,7 @@ public class InMemoryKeyValueStore<K, V> {
             if (ok[0]) {
                 memoryManager.registerInsert(key, value, now);
                 memoryManager.enforceLimit(this::removeKeyForEviction);
+                logWalState(key, StoreWAL.Operation.PUT, walSeq[0]);
             }
             return ok[0];
         } finally {
@@ -498,6 +548,7 @@ public class InMemoryKeyValueStore<K, V> {
             final Long expiresAt = defaultTTLSeconds > 0
                     ? now + TimeUnit.SECONDS.toMillis(defaultTTLSeconds) : null;
             final boolean[] ok = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty()) {
                     return null;
@@ -508,6 +559,7 @@ public class InMemoryKeyValueStore<K, V> {
                     return versions; // value mismatch -> reject
                 }
                 ok[0] = true;
+                walSeq[0] = nextWalSequence();
                 Entry<V> e = new Entry<>(newValue, expiresAt, latest.getVersion() + 1, now,
                         nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 metrics.incrementPuts();
@@ -516,6 +568,7 @@ public class InMemoryKeyValueStore<K, V> {
             if (ok[0]) {
                 memoryManager.registerInsert(key, newValue, now);
                 memoryManager.enforceLimit(this::removeKeyForEviction);
+                logWalState(key, StoreWAL.Operation.PUT, walSeq[0]);
             }
             return ok[0];
         } finally {
@@ -536,12 +589,14 @@ public class InMemoryKeyValueStore<K, V> {
             final String nodeId = Thread.currentThread().getName();
             final Long expiresAt = defaultTTLSeconds > 0
                     ? now + TimeUnit.SECONDS.toMillis(defaultTTLSeconds) : null;
+            final Map<K, Long> walSeqs = new LinkedHashMap<>();
             for (Map.Entry<K, V> e : entries.entrySet()) {
                 K key = e.getKey();
                 V value = e.getValue();
                 validateNotNull(key, "Key");
                 validateNotNull(value, "Value");
                 final VectorClock observed = observedClock(key);
+                final long[] walSeq = {0L};
                 store.compute(key, (k, versions) -> {
                     Entry<V> currentLatest = versions == null || versions.isEmpty() ? null : latest(versions);
                     Entry<V> nv = new Entry<>(value, expiresAt,
@@ -552,6 +607,7 @@ public class InMemoryKeyValueStore<K, V> {
                     final boolean[] conflicted = {false};
                     List<Entry<V>> merged = mergeWrite(versions, nv, applied, conflicted);
                     if (applied[0]) {
+                        walSeq[0] = nextWalSequence();
                         if (conflicted[0]) {
                             metrics.incrementConflicts();
                         } else {
@@ -561,8 +617,14 @@ public class InMemoryKeyValueStore<K, V> {
                     return merged;
                 });
                 memoryManager.registerInsert(key, value, now);
+                if (walSeq[0] > 0L) {
+                    walSeqs.put(key, walSeq[0]);
+                }
             }
             memoryManager.enforceLimit(this::removeKeyForEviction);
+            for (Map.Entry<K, Long> walEntry : walSeqs.entrySet()) {
+                logWalState(walEntry.getKey(), StoreWAL.Operation.PUT, walEntry.getValue());
+            }
         } finally {
             logSlowIfNeeded(System.nanoTime() - start, "putAll", null);
         }
@@ -627,10 +689,14 @@ public class InMemoryKeyValueStore<K, V> {
         validateNotNull(strategy, "ResolutionStrategy");
         final long now = System.currentTimeMillis();
         final String nodeId = Thread.currentThread().getName();
+        final boolean[] resolvedFlag = {false};
+        final long[] walSeq = {0L};
         store.compute(key, (k, versions) -> {
             if (versions == null || versions.isEmpty()) {
                 return null;
             }
+            resolvedFlag[0] = true;
+            walSeq[0] = nextWalSequence();
             Entry<V> latest = latest(versions);
             Entry<V> resolved;
             if (strategy instanceof ResolutionStrategy.LastWriteWins) {
@@ -651,8 +717,11 @@ public class InMemoryKeyValueStore<K, V> {
             metrics.incrementPuts();
             return List.of(resolved);
         });
-        memoryManager.registerInsert(key, resolvedValue, now);
-        memoryManager.enforceLimit(this::removeKeyForEviction);
+        if (resolvedFlag[0]) {
+            memoryManager.registerInsert(key, resolvedValue, now);
+            memoryManager.enforceLimit(this::removeKeyForEviction);
+            logWalState(key, StoreWAL.Operation.RESOLVE, walSeq[0]);
+        }
     }
 
     /**
@@ -690,20 +759,25 @@ public class InMemoryKeyValueStore<K, V> {
             final String nodeId = Thread.currentThread().getName();
             final Long expiresAt = ttlSeconds > 0 ? now + TimeUnit.SECONDS.toMillis(ttlSeconds) : null;
             final V[] result = (V[]) new Object[1];
+            final boolean[] inserted = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty() || allExpired(versions)) {
                     Entry<V> e = new Entry<>(value, expiresAt, 1L, now,
                             nextClock(nodeId, new VectorClock()), useWeakReferences);
                     result[0] = null;
+                    inserted[0] = true;
+                    walSeq[0] = nextWalSequence();
                     metrics.incrementPuts();
                     return List.of(e);
                 }
                 result[0] = latest(versions).getValue();
                 return versions;
             });
-            if (result[0] == null) {
+            if (inserted[0]) {
                 memoryManager.registerInsert(key, value, now);
                 memoryManager.enforceLimit(this::removeKeyForEviction);
+                logWalState(key, StoreWAL.Operation.PUT, walSeq[0]);
             }
             return result[0];
         } finally {
@@ -726,6 +800,7 @@ public class InMemoryKeyValueStore<K, V> {
             final String nodeId = Thread.currentThread().getName();
             final V[] result = (V[]) new Object[1];
             final boolean[] inserted = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty() || allExpired(versions)) {
                     V nv = mappingFunction.apply(key);
@@ -735,6 +810,7 @@ public class InMemoryKeyValueStore<K, V> {
                             nextClock(nodeId, new VectorClock()), useWeakReferences);
                     result[0] = nv;
                     inserted[0] = true;
+                    walSeq[0] = nextWalSequence();
                     metrics.incrementPuts();
                     return List.of(e);
                 }
@@ -744,6 +820,7 @@ public class InMemoryKeyValueStore<K, V> {
             if (inserted[0]) {
                 memoryManager.registerInsert(key, result[0], now);
                 memoryManager.enforceLimit(this::removeKeyForEviction);
+                logWalState(key, StoreWAL.Operation.PUT, walSeq[0]);
             }
             return result[0];
         } finally {
@@ -761,6 +838,9 @@ public class InMemoryKeyValueStore<K, V> {
             final long now = System.currentTimeMillis();
             final String nodeId = Thread.currentThread().getName();
             final V[] result = (V[]) new Object[1];
+            final boolean[] changed = {false};
+            final boolean[] removed = {false};
+            final long[] walSeq = {0L};
             store.compute(key, (k, versions) -> {
                 if (versions == null || versions.isEmpty() || allExpired(versions)) {
                     result[0] = null;
@@ -770,6 +850,9 @@ public class InMemoryKeyValueStore<K, V> {
                 V nv = remappingFunction.apply(key, latest.getValue());
                 if (nv == null) {
                     result[0] = null;
+                    changed[0] = true;
+                    removed[0] = true;
+                    walSeq[0] = nextWalSequence();
                     metrics.incrementDeletes();
                     return null;
                 }
@@ -777,12 +860,19 @@ public class InMemoryKeyValueStore<K, V> {
                 Entry<V> e = new Entry<>(nv, latest.getExpiresAtEpochMillis(), latest.getVersion() + 1, now,
                         nextClock(nodeId, maxClock(activeVersions(versions))), useWeakReferences);
                 result[0] = nv;
+                changed[0] = true;
+                walSeq[0] = nextWalSequence();
                 metrics.incrementPuts();
                 return List.of(e);
             });
-            if (result[0] != null) {
-                memoryManager.registerInsert(key, result[0], now);
-                memoryManager.enforceLimit(this::removeKeyForEviction);
+            if (changed[0]) {
+                if (removed[0]) {
+                    memoryManager.unregister(key);
+                } else {
+                    memoryManager.registerInsert(key, result[0], now);
+                    memoryManager.enforceLimit(this::removeKeyForEviction);
+                }
+                logWalState(key, removed[0] ? StoreWAL.Operation.DELETE : StoreWAL.Operation.PUT, walSeq[0]);
             }
             return result[0];
         } finally {
@@ -812,8 +902,10 @@ public class InMemoryKeyValueStore<K, V> {
     }
 
     public void clear() {
+        long walSeq = nextWalSequence();
         store.clear();
         memoryManager.reset();
+        logWalClear(walSeq);
     }
 
     public int removeExpired() {
@@ -823,12 +915,16 @@ public class InMemoryKeyValueStore<K, V> {
                     .filter(v -> !v.isExpired() && v.getValue() != null)
                     .collect(Collectors.toList());
             if (filtered.isEmpty()) {
+                long walSeq = nextWalSequence();
                 if (store.remove(e.getKey()) != null) {
                     removed++;
                     memoryManager.unregister(e.getKey());
+                    logWalState(e.getKey(), StoreWAL.Operation.DELETE, walSeq);
                 }
             } else if (filtered.size() != e.getValue().size()) {
+                long walSeq = nextWalSequence();
                 store.put(e.getKey(), filtered);
+                logWalState(e.getKey(), StoreWAL.Operation.PUT, walSeq);
             }
         }
         return removed;
@@ -872,6 +968,288 @@ public class InMemoryKeyValueStore<K, V> {
         return metrics.getSlowOperationThresholdMs();
     }
 
+    // ==================== Write-Ahead Log ====================
+
+    /**
+     * Opens a WAL and replays every durable record before returning. Calling this on a fresh
+     * store is the normal crash-recovery path: all writes acknowledged by the previous process
+     * are restored, including unresolved conflicts and their vector clocks.
+     *
+     * <p>If a WAL is already attached, the replacement is opened and replayed first; the old
+     * channel is closed only after the new log has been successfully read.</p>
+     *
+     * @param walPath WAL file path (created with its parent directories when necessary)
+     * @throws StorePersistenceException if the log cannot be opened or replayed
+     */
+    public void enableWAL(String walPath) throws StorePersistenceException {
+        validateNotNull(walPath, "WAL path");
+        enableWAL(Path.of(walPath));
+    }
+
+    /**
+     * Path-typed variant of {@link #enableWAL(String)}.
+     *
+     * @param walPath WAL file path
+     * @throws StorePersistenceException if the log cannot be opened or replayed
+     */
+    public void enableWAL(Path walPath) throws StorePersistenceException {
+        validateNotNull(walPath, "WAL path");
+        Path normalized = walPath.toAbsolutePath().normalize();
+        StoreWAL newWal;
+        try {
+            newWal = new StoreWAL(normalized, gson);
+        } catch (IOException e) {
+            throw new StorePersistenceException("Failed to open WAL: " + normalized, e);
+        }
+
+        synchronized (persistenceLock) {
+            StoreWAL previous = wal;
+            boolean previousReplaying = replayingWAL;
+            replayingWAL = true;
+            try {
+                int recovered = replayRecords(newWal);
+                wal = newWal;
+                this.walPath = normalized;
+                if (previous != null) {
+                    previous.close();
+                }
+                LOGGER.info(() -> "WAL enabled at " + normalized + " (" + recovered + " record(s) replayed)");
+            } catch (StorePersistenceException e) {
+                newWal.close();
+                throw e;
+            } catch (RuntimeException e) {
+                newWal.close();
+                throw new StorePersistenceException("Failed to replay WAL: " + normalized, e);
+            } finally {
+                replayingWAL = previousReplaying;
+            }
+        }
+    }
+
+    /**
+     * Detaches and closes the WAL. Mutations after this call are no longer durable until a WAL
+     * is enabled again or a snapshot is saved.
+     */
+    public void disableWAL() {
+        synchronized (persistenceLock) {
+            StoreWAL current = wal;
+            wal = null;
+            walPath = null;
+            if (current != null) {
+                current.close();
+            }
+        }
+    }
+
+    /** @return the absolute WAL path, or {@code null} when no WAL is attached */
+    public String getWALPath() {
+        Path current = walPath;
+        return current == null ? null : current.toString();
+    }
+
+    /** @return whether a WAL is currently attached */
+    public boolean isWALEnabled() {
+        return wal != null;
+    }
+
+    /** @return the attached WAL, or {@code null} when disabled */
+    public StoreWAL getWAL() {
+        return wal;
+    }
+
+    /**
+     * Replays all currently durable records into this store. This is idempotent because every
+     * record carries the complete post-mutation version list for the affected key. It is also
+     * called automatically by {@link #loadFromFile(String)} so a snapshot plus WAL can be
+     * combined in the correct order after a restart.
+     *
+     * @return number of valid records applied
+     * @throws StorePersistenceException if the WAL cannot be read
+     */
+    public int recoverFromWAL() throws StorePersistenceException {
+        synchronized (persistenceLock) {
+            StoreWAL current = wal;
+            if (current == null) {
+                return 0;
+            }
+            boolean previousReplaying = replayingWAL;
+            replayingWAL = true;
+            try {
+                return replayRecords(current);
+            } finally {
+                replayingWAL = previousReplaying;
+            }
+        }
+    }
+
+    /** Alias for {@link #recoverFromWAL()}. */
+    public int replayWAL() throws StorePersistenceException {
+        return recoverFromWAL();
+    }
+
+    /**
+     * Forces the attached WAL back to zero bytes. Normally called by {@link #saveToFile(String)}
+     * after the snapshot has been moved into place; exposed for administrative use.
+     *
+     * @throws StorePersistenceException if truncation fails
+     */
+    public void truncateWAL() throws StorePersistenceException {
+        synchronized (persistenceLock) {
+            if (wal == null) {
+                return;
+            }
+            try {
+                wal.truncate();
+            } catch (IOException e) {
+                throw new StorePersistenceException("Failed to truncate WAL: " + walPath, e);
+            }
+        }
+    }
+
+    private long nextWalSequence() {
+        return walSequence.incrementAndGet();
+    }
+
+    /**
+     * Records the <em>current</em> state of a key after a mutation. Reading the current state
+     * instead of copying an intermediate value makes a delayed append safely idempotent: if a
+     * newer write lands first, this record simply repeats the newer state instead of resurrecting
+     * an obsolete one. Sequence numbers restore the logical order during replay.
+     */
+    private void logWalState(K key, StoreWAL.Operation requestedOperation, long seq) {
+        StoreWAL current = wal;
+        if (current == null || replayingWAL) {
+            return;
+        }
+
+        synchronized (persistenceLock) {
+            if (wal != current || replayingWAL) {
+                return;
+            }
+            // Read the state while holding the persistence lock. A mutation may have
+            // completed since this method was entered, and the WAL must record the
+            // newest state at append time, not a stale value captured before the lock.
+            List<Entry<V>> active = activeVersions(store.get(key));
+            StoreWAL.Operation operation = active.isEmpty()
+                    ? StoreWAL.Operation.DELETE
+                    : (requestedOperation == StoreWAL.Operation.RESOLVE
+                            ? StoreWAL.Operation.RESOLVE : StoreWAL.Operation.PUT);
+            Map<K, List<Entry<V>>> payload = new LinkedHashMap<>();
+            payload.put(key, active.isEmpty() ? List.of() : new ArrayList<>(active));
+            JsonElement keyJson = gson.toJsonTree(key);
+            JsonElement payloadJson = gson.toJsonTree(payload, typeToken);
+            try {
+                current.append(operation, seq, keyJson, payloadJson);
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "Failed to append WAL record for key '" + key + "'", e);
+            }
+        }
+    }
+
+    private void logWalClear(long seq) {
+        StoreWAL current = wal;
+        if (current == null || replayingWAL) {
+            return;
+        }
+        synchronized (persistenceLock) {
+            if (wal != current || replayingWAL) {
+                return;
+            }
+            try {
+                current.appendClear(seq);
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to append CLEAR record to WAL", e);
+            }
+        }
+    }
+
+    private int replayRecords(StoreWAL source) throws StorePersistenceException {
+        List<StoreWAL.Record> records;
+        try {
+            records = source.readAll();
+        } catch (IOException e) {
+            throw new StorePersistenceException("Failed to read WAL: " + source.getPath(), e);
+        }
+        records.sort(Comparator.comparingLong(StoreWAL.Record::getSeq));
+
+        int applied = 0;
+        for (StoreWAL.Record record : records) {
+            StoreWAL.Operation operation = record.operation();
+            if (operation == null) {
+                continue;
+            }
+            try {
+                switch (operation) {
+                    case CLEAR:
+                        store.clear();
+                        memoryManager.reset();
+                        applied++;
+                        break;
+                    case PUT:
+                    case RESOLVE:
+                        applyWalData(record, false);
+                        applied++;
+                        break;
+                    case DELETE:
+                        applyWalData(record, true);
+                        applied++;
+                        break;
+                    default:
+                        break;
+                }
+            } catch (StorePersistenceException | RuntimeException e) {
+                LOGGER.warning(() -> "Skipping unusable WAL record seq=" + record.getSeq()
+                        + " op=" + record.getOp() + ": " + e.getMessage());
+            }
+            walSequence.accumulateAndGet(record.getSeq(), Math::max);
+        }
+
+        // Restored entries still obey the configured memory budget; eviction callbacks are
+        // suppressed by replayingWAL while this runs.
+        memoryManager.enforceLimit(this::removeKeyForEviction);
+        return applied;
+    }
+
+    private void applyWalData(StoreWAL.Record record, boolean delete)
+            throws StorePersistenceException {
+        if (record.getData() == null) {
+            return;
+        }
+        Map<K, List<Entry<V>>> data;
+        try {
+            data = gson.fromJson(record.getData(), typeToken);
+        } catch (RuntimeException e) {
+            throw new StorePersistenceException(
+                    "Failed to decode WAL record seq=" + record.getSeq(), e);
+        }
+        if (data == null) {
+            return;
+        }
+        validateLoadedTypes(data);
+
+        long now = System.currentTimeMillis();
+        for (Map.Entry<K, List<Entry<V>>> e : data.entrySet()) {
+            K key = e.getKey();
+            if (key == null) {
+                throw new StorePersistenceException("WAL record contains a null key");
+            }
+            if (delete) {
+                store.remove(key);
+                memoryManager.unregister(key);
+                continue;
+            }
+            List<Entry<V>> valid = activeVersions(e.getValue());
+            if (valid.isEmpty()) {
+                store.remove(key);
+                memoryManager.unregister(key);
+            } else {
+                store.put(key, valid);
+                memoryManager.registerInsert(key, latest(valid).getValue(), now);
+            }
+        }
+    }
+
     // ==================== Persistence Operations ====================
 
     public void saveToFile(String filePath) throws StorePersistenceException {
@@ -880,20 +1258,65 @@ public class InMemoryKeyValueStore<K, V> {
 
     public void saveToFile(String filePath, boolean excludeExpired) throws StorePersistenceException {
         long start = System.nanoTime();
-        try (Writer writer = new FileWriter(filePath)) {
-            Map<K, List<Entry<V>>> toSave;
-            if (excludeExpired) {
-                toSave = store.entrySet().stream()
-                        .filter(e -> hasValid(e.getValue()))
-                        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-            } else {
-                toSave = new HashMap<>(store);
+        Path target = Path.of(filePath).toAbsolutePath().normalize();
+        if (walPath != null && walPath.equals(target)) {
+            throw new StorePersistenceException(
+                    "Snapshot path must differ from the active WAL path: " + target);
+        }
+        synchronized (persistenceLock) {
+            Path temp = null;
+            try {
+                Map<K, List<Entry<V>>> toSave;
+                if (excludeExpired) {
+                    toSave = store.entrySet().stream()
+                            .filter(e -> hasValid(e.getValue()))
+                            .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+                } else {
+                    toSave = new HashMap<>(store);
+                }
+
+                Path parent = target.getParent();
+                if (parent == null) {
+                    parent = Path.of(".").toAbsolutePath().normalize();
+                }
+                Files.createDirectories(parent);
+                String fileName = target.getFileName().toString();
+                String prefix = (fileName.length() < 3 ? "snapshot" : fileName) + ".";
+                temp = Files.createTempFile(parent, prefix, ".tmp");
+                try (Writer writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                    gson.toJson(toSave, typeToken, writer);
+                }
+                try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                    channel.force(true);
+                }
+                moveIntoPlace(temp, target);
+                temp = null;
+
+                // The snapshot is now durable. Only at this point may the WAL be reset;
+                // otherwise a crash between writing and truncating would lose records.
+                if (wal != null) {
+                    wal.truncate();
+                }
+            } catch (IOException e) {
+                throw new StorePersistenceException("Failed to save store to file: " + filePath, e);
+            } finally {
+                if (temp != null) {
+                    try {
+                        Files.deleteIfExists(temp);
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup of the temporary snapshot.
+                    }
+                }
             }
-            gson.toJson(toSave, writer);
-        } catch (IOException e) {
-            throw new StorePersistenceException("Failed to save store to file: " + filePath, e);
-        } finally {
-            logSlowIfNeeded(System.nanoTime() - start, "saveToFile", null);
+        }
+        logSlowIfNeeded(System.nanoTime() - start, "saveToFile", null);
+    }
+
+    private static void moveIntoPlace(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -903,12 +1326,16 @@ public class InMemoryKeyValueStore<K, V> {
 
     @SuppressWarnings("unchecked")
     public void loadFromFile(String filePath, boolean merge) throws StorePersistenceException {
-        File file = new File(filePath);
-        if (!file.exists()) {
+        Path path = Path.of(filePath).toAbsolutePath().normalize();
+        if (!Files.exists(path)) {
+            // With no snapshot to load, an attached WAL is the only durable state.
+            if (wal != null) {
+                recoverFromWAL();
+            }
             return;
         }
         long start = System.nanoTime();
-        try (Reader reader = new FileReader(filePath)) {
+        try (java.io.Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             Map<K, List<Entry<V>>> loaded = gson.fromJson(reader, typeToken);
             if (loaded != null) {
                 validateLoadedTypes(loaded);
@@ -931,6 +1358,12 @@ public class InMemoryKeyValueStore<K, V> {
                                 System.currentTimeMillis());
                     }
                 }
+            }
+
+            // A snapshot may be older than the WAL (for example if a crash interrupted the
+            // post-snapshot truncate). Replay afterwards so post-snapshot writes win.
+            if (wal != null) {
+                recoverFromWAL();
             }
         } catch (JsonSyntaxException e) {
             throw new StorePersistenceException(
@@ -1037,6 +1470,7 @@ public class InMemoryKeyValueStore<K, V> {
         stopAutoSnapshot();
         stopCleaner();
         replicationExecutor.shutdownNow();
+        disableWAL();
     }
 
     // ==================== Private Helpers ====================
@@ -1150,10 +1584,12 @@ public class InMemoryKeyValueStore<K, V> {
     }
 
     private boolean removeKeyForEviction(K key) {
+        long walSeq = nextWalSequence();
         List<Entry<V>> removed = store.remove(key);
         if (removed != null && !removed.isEmpty()) {
             memoryManager.unregister(key);
             metrics.incrementEvictions();
+            logWalState(key, StoreWAL.Operation.DELETE, walSeq);
             return true;
         }
         return false;

@@ -1,12 +1,13 @@
 # In-Memory Key-Value Store
 
-A thread-safe, generic In-Memory Key-Value Store implementation in Java with JSON persistence, automatic snapshots, and Time-to-Live (TTL) support.
+A thread-safe, generic In-Memory Key-Value Store implementation in Java with JSON persistence, an append-only write-ahead log (WAL), automatic snapshots, and Time-to-Live (TTL) support.
 
 ## Features
 
 - **Generic Types**: Supports any Key and Value types that are Gson-compatible.
 - **Thread-Safety**: Uses `ConcurrentHashMap` for efficient concurrent access with atomic operations.
 - **JSON Persistence**: Save and load the store's state to/from a JSON file using Google Gson.
+- **Durable WAL**: Append-only, fsynced operation log with exact MVCC/vector-clock replay, partial-tail tolerance, and snapshot-driven truncation.
 - **Auto-Snapshots**: Background task to periodically save the store's state to a file.
 - **TTL (Time-to-Live)**: Automatic expiration of entries with background cleaner thread.
 - **Atomic Operations**: Includes `putIfAbsent`, `computeIfAbsent`, `computeIfPresent` for thread-safe conditional operations.
@@ -15,7 +16,7 @@ A thread-safe, generic In-Memory Key-Value Store implementation in Java with JSO
 - **Bounded Memory**: Soft memory limit with an O(1) access-ordered LRU index and optional weak-reference values.
 - **Optional Support**: `getOptional()` method for safe null-handling.
 - **Clean Architecture**: Follows standard Maven project structure and clean code principles.
-- **Comprehensive Testing**: 100 JUnit tests with Awaitility for async testing.
+- **Comprehensive Testing**: 109 JUnit tests with Awaitility for async testing.
 
 ## TTL (Time-to-Live) Support
 
@@ -225,6 +226,74 @@ before writing, so a caller that reads a value and then writes it receives a cau
 update rather than a false conflict. The clock-aware overloads are for replication
 clients that already have an explicitly observed base clock.
 
+## Durable WAL and Crash Recovery
+
+The WAL is an optional, append-only sequence of newline-delimited JSON records. Every
+successful modifying operation appends one record and forces it to stable storage with
+`FileChannel.force(false)` before the mutator returns. Each record contains:
+
+- the operation (`PUT`, `DELETE`, `RESOLVE`, or `CLEAR`),
+- a store-assigned sequence number used to restore logical order,
+- the key (except for `CLEAR`), and
+- a one-key payload holding the **complete version list**: every value, vector clock,
+  optimistic-lock version, expiration timestamp, and last-write timestamp.
+
+Keeping the full version list, rather than only the newest value, is what allows crash
+recovery to restore unresolved conflicts, merged clocks, TTL metadata, and multi-version
+state exactly.
+
+### Enabling and recovering
+
+```java
+// Option 1: open/replay the WAL in the constructor
+InMemoryKeyValueStore<String, String> store =
+        new InMemoryKeyValueStore<>("data.wal");
+
+// Option 2: attach it explicitly (recommended when configuration is loaded later)
+InMemoryKeyValueStore<String, String> configured = new InMemoryKeyValueStore<>();
+configured.enableWAL("data.wal"); // existing records are replayed here
+
+store.put("key", "value");
+store.remove("old-key");
+store.resolveConflict("key", "resolved", ResolutionStrategy.Manual.INSTANCE);
+store.clear();
+```
+
+A fresh process restores durable state by calling `enableWAL(...)` (or constructing with a
+WAL path). `loadFromFile(snapshot)` first loads the snapshot and then automatically replays
+any remaining WAL records, so writes made after the latest snapshot are not lost.
+
+### Recovery rules
+
+1. Valid records are sorted by their sequence number and applied in order. Sequence numbers
+   matter because a mutation may finish computing before an earlier mutation finishes its
+   append; sorting restores the logical order.
+2. A record's payload replaces the entire version list for its key; it is therefore
+   idempotent if a snapshot already contains the same state.
+3. `DELETE` removes the key, while `CLEAR` removes every key written before it.
+4. A malformed or truncated final line is ignored, and all valid preceding records are kept.
+   On open, a missing trailing newline is repaired so a later append cannot be concatenated
+   onto the damaged tail.
+5. A WAL file that was never snapshotted can be replayed on its own; no JSON snapshot is
+   required.
+
+### Snapshot interaction
+
+`saveToFile` writes the snapshot to a temporary file, fsyncs it, moves it into place
+atomically, and only after that succeeds truncates the WAL to zero bytes. Truncation is
+serialized against WAL appends, so a crash cannot leave a completed snapshot with an
+untracked post-snapshot mutation.
+
+| WAL method | Description |
+|------------|-------------|
+| `InMemoryKeyValueStore(String walPath)` | Opens and replays a WAL during construction |
+| `enableWAL(String/Path walPath)` | Opens a WAL and replays existing records |
+| `recoverFromWAL()` / `replayWAL()` | Replays the attached WAL again (idempotent) |
+| `getWALPath()` / `isWALEnabled()` | Reports the active WAL path and whether one is attached |
+| `getWAL()` | Returns the attached `StoreWAL`, or null |
+| `truncateWAL()` | Forces the WAL back to zero bytes |
+| `disableWAL()` | Closes and detaches the WAL |
+
 ### Working with Custom Objects
 
 ```java
@@ -372,9 +441,14 @@ store.put("d", 4);
 
 | Method | Description |
 |--------|-------------|
-| `saveToFile(String filePath)` | Saves the store to a JSON file |
-| `loadFromFile(String filePath)` | Loads the store from a JSON file (overwrites) |
-| `loadFromFile(String filePath, boolean merge)` | Loads with option to merge with existing data |
+| `saveToFile(String filePath)` | Saves the store to a JSON file atomically, then truncates the WAL |
+| `loadFromFile(String filePath)` | Loads the store from a JSON file (overwrites) and replays the WAL |
+| `loadFromFile(String filePath, boolean merge)` | Loads with option to merge with existing data and replay the WAL |
+| `enableWAL(String/Path walPath)` | Opens a WAL and replays existing records |
+| `recoverFromWAL()` / `replayWAL()` | Replays the attached WAL (idempotent) |
+| `truncateWAL()` | Resets the WAL to zero bytes |
+| `disableWAL()` | Closes and detaches the WAL |
+| `getWALPath()` | Returns the active WAL path, or null |
 
 ### Auto-Snapshot Operations
 
@@ -398,6 +472,9 @@ The project includes comprehensive JUnit tests covering:
 - Memory-manager O(1) LRU order, `touch` promotion, high-volume eviction, and concurrent
   register/evict consistency
 - Persistence (save/load/merge)
+- WAL persistence for `put`, `remove`, and `resolveConflict`; full restart recovery without a
+  snapshot; snapshot-driven truncation; malformed/partial-tail tolerance; conditional and
+  batch mutation replay; TTL and vector-clock metadata recovery
 - Auto-snapshot functionality
 - Edge cases and error handling
 
@@ -413,6 +490,9 @@ All operations are thread-safe:
 - **Write operations**: Use `ConcurrentHashMap`'s internal locking for thread safety
 - **Atomic operations**: `putIfAbsent` and `computeIfAbsent` are atomic
 - **Auto-snapshot**: Uses a dedicated single-thread executor with proper synchronization
+- **WAL**: Appends and snapshot truncation are serialized by one persistence lock; the WAL
+  channel itself serializes writes and forces each record. Recovery applies records through
+  the same thread-safe map and suppresses recursive WAL logging.
 
 ## Error Handling
 
@@ -435,6 +515,10 @@ Common scenarios that throw `StorePersistenceException`:
 - File cannot be read (permission denied)
 - JSON parsing fails (corrupted file)
 - Loaded data contains null keys
+- A WAL cannot be opened, replayed, or truncated
+
+If a WAL append itself fails after an in-memory mutation has already linearized, the mutator
+throws `IllegalStateException` rather than silently acknowledging a non-durable write.
 
 ## Null Handling
 
