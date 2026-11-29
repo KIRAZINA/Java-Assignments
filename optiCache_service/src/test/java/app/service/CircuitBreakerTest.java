@@ -144,6 +144,28 @@ class CircuitBreakerTest {
     }
 
     /**
+     * With no stale entry to fall back on, an OPEN breaker must surface as
+     * CircuitOpenException (not a generic upstream failure) so the HTTP layer can add
+     * Retry-After and tell the client exactly when a retry is worthwhile.
+     */
+    @Test
+    void shouldSurfaceCircuitOpenWhenNoStaleDataExists() {
+        ExternalApiClient failing = query -> {
+            throw new RuntimeException("downstream is down");
+        };
+        Cache<String, String> cache = new LRUCache<>(10, 300);
+        CircuitBreaker breaker = new CircuitBreaker(1, 60_000);
+        DataService service = new DataService(cache, failing, breaker,
+                CacheMetrics.noop(), 2_000);
+
+        assertThrows(DataService.UpstreamUnavailableException.class,
+                () -> service.fetchData("no-fallback"));
+        assertEquals(CircuitBreaker.State.OPEN, breaker.getState());
+        assertThrows(DataService.CircuitOpenException.class,
+                () -> service.fetchData("no-fallback"));
+    }
+
+    /**
      * Task 5.4: a hung upstream must not block waiters indefinitely. The coalesced future
      * times out after 300 ms even though the API sleeps 5 s, and with no stale data available
      * the caller receives UpstreamUnavailableException whose root cause is the TimeoutException.

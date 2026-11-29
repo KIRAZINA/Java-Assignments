@@ -51,8 +51,8 @@ import java.util.concurrent.TimeoutException;
  * {@link CacheStatus#STALE}. A virtual thread then refreshes the entry in the background so the
  * NEXT request finds fresh data. Users see slightly-old data instead of a 500 — almost always
  * the right trade for read-heavy workloads (this is what Cloudflare/Vercel CDNs do at the edge).
- * Because the failure never propagates to the user, one failing dependency cannot cascade into
- * an outage of this service.</p>
+ * When no stale value exists, the failure is surfaced as {@link UpstreamUnavailableException}
+ * (or {@link CircuitOpenException} when the breaker is OPEN) for the HTTP layer to map to 503.</p>
  */
 @Service
 public class DataService {
@@ -180,10 +180,17 @@ public class DataService {
                                                      Throwable upstreamFailure) {
         String stale = queryCache.getStale(key);
         if (stale == null) {
+            // Preserve the breaker's fail-fast signal: the controller maps it to 503 with a
+            // Retry-After header, which is more useful than collapsing it into a generic
+            // upstream outage. Other failures remain UpstreamUnavailableException.
+            Throwable cause = rootCause(upstreamFailure);
+            if (cause instanceof CircuitOpenException circuitOpen) {
+                throw circuitOpen;
+            }
             // Nothing to fall back on: surface the failure (with its root cause) to the caller.
             throw new UpstreamUnavailableException(
                     "Upstream unavailable and no cached value exists for '" + originalQuery + "'",
-                    rootCause(upstreamFailure));
+                    cause);
         }
         metrics.incrementRequest("stale");
         LOGGER.debug("Serving STALE data for key '{}' while revalidating", key);
